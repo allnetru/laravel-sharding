@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.8 - 2026-12-03
+
+### Fixed
+
+- **An unordered fan-out read merges in key order on PostgreSQL.** `get()` and `cursor()` with no order and no limit read every shard and merged the rows by the primary key, which the merge falls back to when nothing is ordered, while each shard returned its rows in physical order. SQLite's rowid order matched the key and hid it; PostgreSQL answers in heap order, so the merged rows came back interleaved. Each shard's unbounded read is now ordered by the qualified key, as the bounded reads already were. Queries with no key to order by are left alone: grouped, distinct and aggregate selects, and derived tables from `fromRaw()`; a union is ordered by the bare key. Found while porting the package to Laravel Rust.
+
 ## v0.6.7 - 2026-11-27
 
 ### Fixed
@@ -64,6 +70,7 @@ app(ShardMover::class)->move(
     to: $newTenantId,
     filter: fn ($query) => $query->where('settlement_id', $settlement->getKey()),
 );
+
 
 
 
