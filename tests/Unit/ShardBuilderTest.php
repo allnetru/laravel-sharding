@@ -177,6 +177,51 @@ class ShardBuilderTest extends TestCase
         }
     }
 
+    public function testAnUnorderedGetOrdersEachShardForTheMerge(): void
+    {
+        $this->seedInterleaved();
+        $this->startLoggingShardQueries();
+
+        $this->assertSame([1, 2, 3, 4, 5, 6], Item::get()->pluck('id')->all());
+
+        // SQLite answers in rowid order either way; Postgres answers in heap
+        // order, and the merge interleaved those rows wrongly
+        foreach (['shard_1', 'shard_2'] as $connection) {
+            $this->assertStringContainsString('order by "items"."id" asc', $this->lastSelectOn($connection));
+        }
+    }
+
+    public function testAnUnorderedCursorOrdersEachShardForTheMerge(): void
+    {
+        $this->seedInterleaved();
+        $this->startLoggingShardQueries();
+
+        $this->assertSame([1, 2, 3, 4, 5, 6], Item::cursor()->pluck('id')->all());
+
+        foreach (['shard_1', 'shard_2'] as $connection) {
+            $this->assertStringContainsString('order by "items"."id" asc', $this->lastSelectOn($connection));
+        }
+    }
+
+    public function testAGroupedOrDistinctGetIsNotOrderedByTheKey(): void
+    {
+        $this->seedInterleaved();
+        $this->startLoggingShardQueries();
+
+        Item::query()->selectRaw('value, max(id) as top')->groupBy('value')->get();
+
+        // Postgres refuses an order by a column a grouped query does not select
+        foreach (['shard_1', 'shard_2'] as $connection) {
+            $this->assertStringNotContainsString('order by', $this->lastSelectOn($connection));
+        }
+
+        Item::query()->distinct()->get(['value']);
+
+        foreach (['shard_1', 'shard_2'] as $connection) {
+            $this->assertStringNotContainsString('order by', $this->lastSelectOn($connection));
+        }
+    }
+
     public function testAnUnboundedGetStaysUnbounded(): void
     {
         $this->seedInterleaved();
