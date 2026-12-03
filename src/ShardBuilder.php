@@ -527,6 +527,7 @@ class ShardBuilder extends EloquentBuilder
 
         $batches = $this->runOnConnections(function (string $name, array $config) use ($columns) {
             $builder = $this->replicateForConnection($name);
+            $this->orderForMerge($builder);
 
             return $builder->get($columns)->all();
         });
@@ -847,6 +848,36 @@ class ShardBuilder extends EloquentBuilder
         }
 
         return max(0, $offset ?? 0) + $limit;
+    }
+
+    /**
+     * Order one shard's unbounded read the way the merge compares its rows.
+     *
+     * compareModels() falls back to the primary key when nothing was ordered,
+     * and the merge only holds when every shard answers in that order. SQLite
+     * answers in rowid order anyway, which hid this; Postgres answers in heap
+     * order, and the merged rows came back interleaved.
+     *
+     * Left alone when there is no key to order by: a grouped, distinct or
+     * aggregate select does not carry it, and Postgres refuses an order by a
+     * column such a query does not select; a derived table from `fromRaw()`
+     * may not have it at all. A union is ordered by the bare name, because
+     * its order applies to the combined rows rather than to a table.
+     *
+     * @param self $builder
+     * @return void
+     */
+    protected function orderForMerge(self $builder): void
+    {
+        $query = $this->getQuery();
+
+        if (!empty($query->orders) || !empty($query->groups) || $query->distinct !== false
+            || !is_string($query->from) || $this->isBareAggregate()) {
+            return;
+        }
+
+        $key = $this->getModel()->getKeyName();
+        $builder->orderBy(empty($query->unions) ? $builder->qualifyColumn($key) : $key);
     }
 
     /**
@@ -1224,7 +1255,9 @@ class ShardBuilder extends EloquentBuilder
             $iterators = [];
 
             foreach ($this->connections() as $name => $config) {
-                $iterators[$name] = $this->replicateForConnection($name)->cursor()->getIterator();
+                $builder = $this->replicateForConnection($name);
+                $this->orderForMerge($builder);
+                $iterators[$name] = $builder->cursor()->getIterator();
             }
 
             yield from $this->mergeShardResults($iterators);
