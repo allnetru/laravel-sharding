@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.9 - 2026-12-06
+
+### Fixed
+
+- **A raw aggregate the package did not know by name is answered from its shard again.** Since v0.6.8 a fan-out read and a bounded read order each shard by the key unless the select is a bare aggregate. The test for that knew only `count`, `sum`, `avg`, `min`, `max` and the PostGIS aggregates. So a pinned `selectRaw('percentile_cont(0.5) within group (order by seconds) as median, count(*) as visits')` got `order by "table"."id"`, and PostgreSQL refused it with SQLSTATE 42803. `coalesce(sum(value), 0)` and `round(avg(value), 2)` failed the same way. An item now counts as an aggregate in three cases. Its outermost call is a known aggregate: the general-purpose ones of PostgreSQL, MySQL, SQLite and SQL Server, PostGIS's, and any name listed in the new `sharding.aggregates` option. Or the call is followed by `within group (…)`, whatever its name. Or a scalar call wraps one of those at any depth. A window, a set-returning call, and `min`/`max`/`st_union`/`st_collect` over several arguments still answer per row. An unpinned raw aggregate is refused as before.
+
 ## v0.6.8 - 2026-12-03
 
 ### Fixed
@@ -70,6 +76,7 @@ app(ShardMover::class)->move(
     to: $newTenantId,
     filter: fn ($query) => $query->where('settlement_id', $settlement->getKey()),
 );
+
 
 
 
