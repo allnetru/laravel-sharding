@@ -111,6 +111,24 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Aggregates Of Your Own
+    |--------------------------------------------------------------------------
+    |
+    | A raw select made only of aggregates — `selectRaw('sum(value) as total')`
+    | with no `group by` — answers one row, so a query pinned to one shard is
+    | left unordered, Postgres refusing an order by a column it does not
+    | group, and an unpinned one is refused, because nothing says how to add
+    | the shards' answers up. The package knows the aggregates of PostgreSQL,
+    | MySQL, SQLite, SQL Server and PostGIS by name, and any ordered-set one
+    | by its `within group`. List here the names of aggregates your database
+    | defines itself, with `create aggregate`, so they are read the same way.
+    */
+    'aggregates' => [
+        // 'median',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Routing cache
     |--------------------------------------------------------------------------
     |
