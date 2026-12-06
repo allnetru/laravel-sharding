@@ -968,6 +968,61 @@ class ShardBuilder extends EloquentBuilder
     }
 
     /**
+     * The general-purpose aggregates: each answers once over every row given to it.
+     *
+     * Those of PostgreSQL, MySQL, SQLite and SQL Server. An ordered-set
+     * aggregate is not listed, because it is told by its `within group`
+     * rather than by its name. A project's own aggregates, made with
+     * `create aggregate`, are added through `sharding.aggregates`.
+     *
+     * @var list<string>
+     */
+    protected const AGGREGATES = [
+        // the five every engine has
+        'count', 'sum', 'avg', 'min', 'max',
+        // values collected into one
+        'array_agg', 'string_agg', 'group_concat', 'listagg', 'xmlagg',
+        'json_agg', 'jsonb_agg', 'json_agg_strict', 'jsonb_agg_strict',
+        'json_object_agg', 'jsonb_object_agg', 'json_object_agg_strict', 'jsonb_object_agg_strict',
+        'json_object_agg_unique', 'jsonb_object_agg_unique',
+        'json_object_agg_unique_strict', 'jsonb_object_agg_unique_strict',
+        'json_arrayagg', 'json_objectagg', 'json_group_array', 'json_group_object',
+        'jsonb_group_array', 'jsonb_group_object', 'range_agg', 'range_intersect_agg',
+        // logical and bitwise
+        'bool_and', 'bool_or', 'every', 'bit_and', 'bit_or', 'bit_xor', 'checksum_agg',
+        // statistics
+        'stddev', 'stddev_pop', 'stddev_samp', 'std', 'stdev', 'stdevp',
+        'variance', 'var_pop', 'var_samp', 'var', 'varp',
+        'corr', 'covar_pop', 'covar_samp', 'regr_avgx', 'regr_avgy', 'regr_count',
+        'regr_intercept', 'regr_r2', 'regr_slope', 'regr_sxx', 'regr_sxy', 'regr_syy',
+        // the rest
+        'total', 'count_big', 'any_value', 'approx_count_distinct',
+    ];
+
+    /**
+     * The aggregates that are scalars when given more than one argument.
+     *
+     * SQLite's `max(value, 10)` answers per row, the way `greatest()` does.
+     *
+     * @var list<string>
+     */
+    protected const OVERLOADED = ['min', 'max'];
+
+    /**
+     * The functions that answer once per element, whatever they wrap.
+     *
+     * @var list<string>
+     */
+    protected const SET_RETURNING = [
+        'unnest', 'generate_series', 'generate_subscripts',
+        'json_array_elements', 'jsonb_array_elements',
+        'json_array_elements_text', 'jsonb_array_elements_text',
+        'json_each', 'jsonb_each', 'json_each_text', 'jsonb_each_text',
+        'json_object_keys', 'jsonb_object_keys', 'jsonb_path_query',
+        'regexp_matches', 'regexp_split_to_table', 'string_to_table',
+    ];
+
+    /**
      * The PostGIS functions that answer once over every row given to them.
      *
      * @var list<string>
@@ -1036,10 +1091,13 @@ class ShardBuilder extends EloquentBuilder
     /**
      * Whether one selected item collapses every row into one.
      *
-     * The aggregate has to be the outermost call: `st_asewkt(st_collect(geom))`
-     * collapses because `st_collect` does, while `st_astext(geom)` answers per
-     * row and is not an aggregate at all. A window turns any of them back into
-     * one row per input row, so `sum(value) over (…)` is not one either.
+     * The aggregate has to be the outermost call, or sit under scalar calls
+     * only: `st_asewkt(st_collect(geom))` and `coalesce(sum(value), 0)`
+     * collapse because the aggregate inside does, while `st_astext(geom)`
+     * answers per row. An aggregate is a known name, a name configured in
+     * `sharding.aggregates`, or any call followed by `within group (…)`,
+     * which only an ordered-set aggregate takes. A window turns any of them
+     * back into one row per input row, so `sum(value) over (…)` is not one.
      *
      * @param string $item One item of the select list.
      *
@@ -1057,50 +1115,50 @@ class ShardBuilder extends EloquentBuilder
             return false;
         }
 
-        if (preg_match('/^\s*(count|sum|avg|min|max)\s*\(/i', $item, $named) === 1) {
-            /*
-            | min() and max() are aggregates over one argument and scalars
-            | over two: SQLite's `max(value, 10)` answers per row, and calling
-            | it collapsing would refuse an ordinary query and drop the
-            | ordering from a pinned one.
-            */
-            return !in_array(strtolower($named[1]), ['min', 'max'], true)
-                || count($this->argumentsOf($item)) === 1;
-        }
+        $call = $this->callOf($item);
 
-        if (preg_match('/^\s*(st_\w+)\s*\(/i', $item, $spatial) !== 1) {
+        if ($call === null) {
             return false;
         }
 
-        $function = strtolower($spatial[1]);
+        [$function, $arguments, $rest] = $call;
 
         /*
-        | The PostGIS aggregates: every other st_* answers per row.
-        |
-        | By the arguments as well as the name, because two of them are
-        | overloaded the way min() and max() are: `st_union(a, b)` unions two
-        | geometries of one row and answers per row, while `st_union(geom)`
-        | unions the column and answers once.
+        | `percentile_cont(0.5) within group (order by seconds)`: the clause
+        | belongs to ordered-set aggregates alone — percentile_cont, mode, and
+        | rank() or cume_dist() as hypothetical-set ones — so it says
+        | "aggregate" whatever the function is called.
         */
-        if (in_array($function, self::SPATIAL_AGGREGATES, true)) {
-            return !in_array($function, self::SPATIAL_OVERLOADED, true)
-                || count($this->argumentsOf($item)) === 1;
+        if (preg_match('/^\s*within\s+group\s*\(/i', $rest) === 1) {
+            return true;
+        }
+
+        /*
+        | Some are aggregates over one argument and scalars over more:
+        | SQLite's `max(value, 10)` and PostGIS's `st_union(a, b)` answer per
+        | row, and calling them collapsing would refuse an ordinary query and
+        | drop the ordering from a pinned one. Over several arguments they are
+        | read as the scalar wrappers they are, below.
+        */
+        $scalar = in_array($function, [...self::OVERLOADED, ...self::SPATIAL_OVERLOADED], true)
+            && count($arguments) > 1;
+
+        if (!$scalar && in_array($function, $this->aggregateNames(), true)) {
+            return true;
         }
 
         // set-returning, so nothing inside it can make the result one row
-        if (in_array($function, self::SPATIAL_SET_RETURNING, true)) {
+        if (in_array($function, [...self::SET_RETURNING, ...self::SPATIAL_SET_RETURNING], true)) {
             return false;
         }
 
         /*
         | A scalar wrapper around an aggregate, at whatever depth it sits:
-        | `st_x(st_centroid(st_collect(geom)))` is one row because st_collect
-        | is, and the two scalars around it each answer once. Matching only
-        | one level of wrapping missed exactly that, and the query it was
-        | written for — the centre of an upload — went back to being ordered
-        | by a column it does not select.
+        | `st_x(st_centroid(st_collect(geom)))` and `round(avg(value), 2)` are
+        | one row because the aggregate is, and the scalars around it each
+        | answer once.
         */
-        foreach ($this->argumentsOf($item) as $argument) {
+        foreach ($arguments as $argument) {
             if ($this->collapsesToOneRow($argument)) {
                 return true;
             }
@@ -1110,20 +1168,40 @@ class ShardBuilder extends EloquentBuilder
     }
 
     /**
-     * The arguments of the outermost call in an expression.
+     * Every name this query treats as an aggregate.
+     *
+     * The package's own and those a project adds in `sharding.aggregates`,
+     * lowercased, since SQL does not tell `SUM` from `sum`.
+     *
+     * @return list<string>
+     */
+    protected function aggregateNames(): array
+    {
+        $configured = array_map(
+            static fn (mixed $name): string => strtolower((string) $name),
+            array_values((array) config('sharding.aggregates', [])),
+        );
+
+        return [...self::AGGREGATES, ...self::SPATIAL_AGGREGATES, ...$configured];
+    }
+
+    /**
+     * The call an expression starts with.
      *
      * @param string $item One item of the select list.
      *
-     * @return list<string> Empty when the expression is not a call.
+     * @return array{0: string, 1: list<string>, 2: string}|null The lowercased
+     *     name without its schema, the arguments, and whatever follows the
+     *     closing parenthesis; null when the expression does not start with a
+     *     call.
      */
-    protected function argumentsOf(string $item): array
+    protected function callOf(string $item): ?array
     {
-        $open = strpos($item, '(');
-
-        if ($open === false) {
-            return [];
+        if (preg_match('/^\s*(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*\(/i', $item, $match) !== 1) {
+            return null;
         }
 
+        $open = strlen($match[0]) - 1;
         $depth = 0;
         $length = strlen($item);
 
@@ -1131,11 +1209,15 @@ class ShardBuilder extends EloquentBuilder
             if ($item[$position] === '(') {
                 $depth++;
             } elseif ($item[$position] === ')' && --$depth === 0) {
-                return $this->selectedItems(substr($item, $open + 1, $position - $open - 1));
+                return [
+                    strtolower($match[1]),
+                    $this->selectedItems(substr($item, $open + 1, $position - $open - 1)),
+                    substr($item, $position + 1),
+                ];
             }
         }
 
-        return [];
+        return null;
     }
 
     /**

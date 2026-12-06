@@ -504,6 +504,49 @@ Organization::groupBy('x')->having(...)->sum('y');
 Pin such a query with `onShardConnection()`, or give it its shard key, and it
 runs as ordinary Eloquent on the one shard that owns the answer.
 
+#### Raw aggregates
+
+A select made only of aggregates and with no `group by` answers one row:
+
+```php
+Visit::where('tenant_id', $tenant)
+    ->selectRaw('percentile_cont(0.5) within group (order by seconds) as median, count(*) as visits')
+    ->first();
+```
+
+Pinned to one shard, such a query runs as written — no order by the key is
+added, because Postgres refuses one on a column the query neither groups nor
+aggregates. Unpinned, it is refused with `UnsupportedCrossShardQuery`: every
+shard answers its own row, and nothing in the select list says how to add them
+up.
+
+An item of the select list counts as an aggregate when:
+
+- its outermost call is a known aggregate: `count`, `sum`, `avg`, `min`, `max`,
+  the collecting ones (`array_agg`, `string_agg`, `group_concat`, `json_agg`,
+  `jsonb_agg`, `json_object_agg`, `json_arrayagg`, `json_group_array`, …), the
+  logical and bitwise ones (`bool_and`, `bool_or`, `every`, `bit_and`,
+  `bit_or`, `bit_xor`), the statistical ones (`stddev*`, `variance`, `var_*`,
+  `corr`, `covar_*`, `regr_*`) and the PostGIS ones (`st_collect`, `st_union`,
+  `st_extent`, …) — `ShardBuilder::AGGREGATES` and `SPATIAL_AGGREGATES` hold
+  the full list;
+- it is any call followed by `within group (…)`, which only an ordered-set
+  aggregate takes: `percentile_cont`, `percentile_disc`, `mode`, and `rank`,
+  `dense_rank`, `percent_rank` and `cume_dist` as hypothetical-set aggregates;
+- it is a scalar call wrapping one of those at any depth:
+  `coalesce(sum(value), 0)`, `round(avg(value), 2)`,
+  `st_x(st_centroid(st_collect(geom)))`.
+
+`filter (where …)` after the call and `distinct` inside it change nothing. A
+window does: `sum(value) over (…)` answers per row and is never an aggregate.
+`min`, `max`, `st_union` and `st_collect` are aggregates over one argument and
+scalars over several, as SQLite's `max(value, 10)` is. A set-returning call
+such as `unnest(array_agg(x))` or `st_dump(st_collect(geom))` answers once per
+element, whatever it wraps.
+
+An aggregate your database defines itself, with `create aggregate`, is listed
+by name in `sharding.aggregates`.
+
 ### Global scopes
 
 Global scopes are carried to every shard, so `SoftDeletes` hides the same rows
