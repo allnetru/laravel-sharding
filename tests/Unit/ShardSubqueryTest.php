@@ -5,6 +5,7 @@ namespace Allnetru\Sharding\Tests\Unit;
 use Allnetru\Sharding\Models\Concerns\Shardable;
 use Allnetru\Sharding\ShardingManager;
 use Allnetru\Sharding\Tests\TestCase;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -108,6 +109,16 @@ class ShardSubqueryTest extends TestCase
         $this->assertStringNotContainsString($this->files[1], $query->toBase()->toSql());
     }
 
+    public function testAGlobalScopeCarryingASubqueryDoesNotResolveItselfForever(): void
+    {
+        $tenant = $this->tenantAway();
+
+        // the scope's whereIn reaches __call while the key is being read through the scopes themselves
+        $ids = ScopedSubqueryPlot::query()->where('tenant_id', $tenant)->pluck('id')->all();
+
+        $this->assertSame([1], array_map('intval', $ids));
+    }
+
     public function testASubqueryOfNoKeyIsLeftAsItWas(): void
     {
         $tenant = $this->tenantAway();
@@ -131,6 +142,21 @@ class SubqueryPlot extends Model
     public $timestamps = false;
 
     protected string $shardKey = 'tenant_id';
+}
+
+class ScopedSubqueryPlot extends SubqueryPlot
+{
+    protected static function booted(): void
+    {
+        // only plots an item names, the subquery keyed by the tenant the outer query asks for
+        static::addGlobalScope('with_items', static function (Builder $query): void {
+            $tenant = collect($query->getQuery()->wheres)->firstWhere('column', 'tenant_id')['value'] ?? null;
+
+            if ($tenant !== null) {
+                $query->whereIn('id', SubqueryPlotItem::query()->where('tenant_id', $tenant)->select('plot_id'));
+            }
+        });
+    }
 }
 
 class SubqueryPlotItem extends Model

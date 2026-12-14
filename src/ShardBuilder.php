@@ -40,6 +40,13 @@ class ShardBuilder extends EloquentBuilder
     public const WITHOUT_REPLICAS_SCOPE = 'without_replicas';
 
     /**
+     * Whether the shard a call's subquery may stand on is being read: a scope applied meanwhile forwards as before.
+     *
+     * @var bool
+     */
+    protected bool $readingSubqueryShard = false;
+
+    /**
      * Indicates whether the builder operates on a single shard connection.
      */
     protected bool $singleConnection = false;
@@ -453,7 +460,7 @@ class ShardBuilder extends EloquentBuilder
      */
     public function __call($method, $parameters)
     {
-        $shard = $this->singleConnection ? null : $this->subqueryShard($parameters);
+        $shard = $this->singleConnection || $this->readingSubqueryShard ? null : $this->subqueryShard($parameters);
 
         if ($shard === null) {
             return parent::__call($method, $parameters);
@@ -483,7 +490,15 @@ class ShardBuilder extends EloquentBuilder
             return null;
         }
 
-        $shard = $this->keyedShard();
+        // the key is read through the model's scopes, and a scope may carry a subquery of its own: on the clones
+        // that reading makes, the flag is already set, so the scope's call is forwarded as it always was
+        $this->readingSubqueryShard = true;
+
+        try {
+            $shard = $this->keyedShard();
+        } finally {
+            $this->readingSubqueryShard = false;
+        }
 
         foreach ($subqueries as $subquery) {
             // connections are held once each by the manager, so the same shard is the same object
