@@ -437,6 +437,65 @@ class ShardBuilder extends EloquentBuilder
     }
 
     /**
+     * @inheritdoc
+     *
+     * A subquery on the shard this query's key names is handed over with the
+     * base builder standing on that shard for the call. The subquery answers
+     * `getConnection()` through `toBase()`, keyed, while the base builder
+     * holds the model's default connection until the query runs; Laravel took
+     * the two for different databases and prefixed the subquery's table with
+     * the shard's database name — a schema that does not exist on PostgreSQL.
+     * A subquery on another shard, or on none, is left as it always was.
+     *
+     * @param string $method
+     * @param array<int, mixed> $parameters
+     * @return mixed
+     */
+    public function __call($method, $parameters)
+    {
+        $shard = $this->singleConnection ? null : $this->subqueryShard($parameters);
+
+        if ($shard === null) {
+            return parent::__call($method, $parameters);
+        }
+
+        $connection = $this->getQuery()->connection;
+        $this->getQuery()->connection = DB::connection($shard);
+
+        try {
+            return parent::__call($method, $parameters);
+        } finally {
+            $this->getQuery()->connection = $connection;
+        }
+    }
+
+    /**
+     * The shard this query's key names, when a subquery among the arguments stands on the same one.
+     *
+     * @param array<int, mixed> $parameters The call's arguments.
+     * @return string|null
+     */
+    protected function subqueryShard(array $parameters): ?string
+    {
+        $subqueries = array_filter($parameters, static fn (mixed $one): bool => $one instanceof self);
+
+        if ($subqueries === []) {
+            return null;
+        }
+
+        $shard = $this->keyedShard();
+
+        foreach ($subqueries as $subquery) {
+            // connections are held once each by the manager, so the same shard is the same object
+            if ($shard !== null && $subquery->getConnection() === DB::connection($shard)) {
+                return $shard;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Pin the builder to one shard connection.
      *
      * What makes colocation pay off. Setting the model's connection alone does
