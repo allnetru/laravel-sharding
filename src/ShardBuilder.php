@@ -40,6 +40,13 @@ class ShardBuilder extends EloquentBuilder
     public const WITHOUT_REPLICAS_SCOPE = 'without_replicas';
 
     /**
+     * Whether the shard a call's subquery may stand on is being read: a scope applied meanwhile forwards as before.
+     *
+     * @var bool
+     */
+    protected bool $readingSubqueryShard = false;
+
+    /**
      * Indicates whether the builder operates on a single shard connection.
      */
     protected bool $singleConnection = false;
@@ -434,6 +441,73 @@ class ShardBuilder extends EloquentBuilder
         foreach ($this->removedScopes as $identifier) {
             $builder->withoutGlobalScope($identifier);
         }
+    }
+
+    /**
+     * @inheritdoc
+     *
+     * A subquery on the shard this query's key names is handed over with the
+     * base builder standing on that shard for the call. The subquery answers
+     * `getConnection()` through `toBase()`, keyed, while the base builder
+     * holds the model's default connection until the query runs; Laravel took
+     * the two for different databases and prefixed the subquery's table with
+     * the shard's database name — a schema that does not exist on PostgreSQL.
+     * A subquery on another shard, or on none, is left as it always was.
+     *
+     * @param string $method
+     * @param array<int, mixed> $parameters
+     * @return mixed
+     */
+    public function __call($method, $parameters)
+    {
+        $shard = $this->singleConnection || $this->readingSubqueryShard ? null : $this->subqueryShard($parameters);
+
+        if ($shard === null) {
+            return parent::__call($method, $parameters);
+        }
+
+        $connection = $this->getQuery()->connection;
+        $this->getQuery()->connection = DB::connection($shard);
+
+        try {
+            return parent::__call($method, $parameters);
+        } finally {
+            $this->getQuery()->connection = $connection;
+        }
+    }
+
+    /**
+     * The shard this query's key names, when a subquery among the arguments stands on the same one.
+     *
+     * @param array<int, mixed> $parameters The call's arguments.
+     * @return string|null
+     */
+    protected function subqueryShard(array $parameters): ?string
+    {
+        $subqueries = array_filter($parameters, static fn (mixed $one): bool => $one instanceof self);
+
+        if ($subqueries === []) {
+            return null;
+        }
+
+        // the key is read through the model's scopes, and a scope may carry a subquery of its own: on the clones
+        // that reading makes, the flag is already set, so the scope's call is forwarded as it always was
+        $this->readingSubqueryShard = true;
+
+        try {
+            $shard = $this->keyedShard();
+        } finally {
+            $this->readingSubqueryShard = false;
+        }
+
+        foreach ($subqueries as $subquery) {
+            // connections are held once each by the manager, so the same shard is the same object
+            if ($shard !== null && $subquery->getConnection() === DB::connection($shard)) {
+                return $shard;
+            }
+        }
+
+        return null;
     }
 
     /**
