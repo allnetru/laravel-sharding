@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.10 - 2026-12-14
+
+### Fixed
+
+- **A keyed subquery runs beside its outer query on the shard they share.** `whereIn('id', Item::query()->where('tenant_id', $t)->select('plot_id'))` is forwarded to the outer query's base builder, which holds the model's default connection until the query runs, while the subquery answers `getConnection()` through `toBase()` with the shard its key names (since v0.6.5). Laravel took the two for different databases and prefixed the subquery's table with the shard's database name: on PostgreSQL a schema that does not exist (SQLSTATE 42P01), on SQLite a database that is not attached. It showed on the first tenant whose gallery lived off the default shard. `ShardBuilder::__call()` now stands the base builder on its keyed shard for a call carrying a subquery on that same shard, and puts it back after; a subquery on another shard, or on none, compiles as before. A global scope that carries such a subquery is forwarded as before while the key is read through it, so it does not resolve itself again.
+
 ## v0.6.9 - 2026-12-06
 
 ### Fixed
@@ -675,7 +681,7 @@ Anything that funnels through `get()` — `first`, `find`, `value`, `whereIn`, `
 ### What's Changed
 
 * chore: update CHANGELOG for v0.2.1 by @allnetru in https://github.com/allnetru/laravel-sharding/pull/41
-* Bump the composer group across 1 directory with 9 updates by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/40
+* Bump the composer group across 1 directory with 9 updates by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/40
 * fix: Snowflake identifiers could collide by @allnetru in https://github.com/allnetru/laravel-sharding/pull/42
 
 **Full Changelog**: https://github.com/allnetru/laravel-sharding/compare/v0.2.1...v0.3.0
@@ -781,10 +787,10 @@ deployment with more than one process minting ids.
 ### What's Changed
 
 * chore: update CHANGELOG for v0.2.0 by @allnetru in https://github.com/allnetru/laravel-sharding/pull/35
-* Bump league/commonmark from 2.8.1 to 2.8.2 in the composer group across 1 directory by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/36
+* Bump league/commonmark from 2.8.1 to 2.8.2 in the composer group across 1 directory by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/36
 * fix: Laravel 13 compatibility for ShardBuilder::updateOrCreate by @allnetru in https://github.com/allnetru/laravel-sharding/pull/39
-* Bump symfony/routing from 7.3.2 to 7.4.15 in the composer group across 1 directory by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/37
-* Bump actions/checkout from 6 to 7 by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/38
+* Bump symfony/routing from 7.3.2 to 7.4.15 in the composer group across 1 directory by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/37
+* Bump actions/checkout from 6 to 7 by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/38
 
 **Full Changelog**: https://github.com/allnetru/laravel-sharding/compare/v0.2.0...v0.2.1
 
@@ -802,14 +808,14 @@ deployment with more than one process minting ids.
 ### What's Changed
 
 * chore: update CHANGELOG for v0.1.5 by @allnetru in https://github.com/allnetru/laravel-sharding/pull/24
-* Bump actions/checkout from 5 to 6 by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/25
-* Bump symfony/http-foundation from 7.3.3 to 7.4.0 in the composer group across 1 directory by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/26
-* Bump peter-evans/create-pull-request from 7 to 8 by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/27
-* Bump phpunit/phpunit from 11.5.39 to 11.5.50 in the composer group across 1 directory by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/28
+* Bump actions/checkout from 5 to 6 by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/25
+* Bump symfony/http-foundation from 7.3.3 to 7.4.0 in the composer group across 1 directory by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/26
+* Bump peter-evans/create-pull-request from 7 to 8 by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/27
+* Bump phpunit/phpunit from 11.5.39 to 11.5.50 in the composer group across 1 directory by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/28
 * Claude skills by @allnetru in https://github.com/allnetru/laravel-sharding/pull/31
-* Bump the composer group across 1 directory with 2 updates by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/29
-* Bump ramsey/composer-install from 3 to 4 by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/30
-* Bump league/commonmark from 2.7.1 to 2.8.1 in the composer group across 1 directory by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/32
+* Bump the composer group across 1 directory with 2 updates by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/29
+* Bump ramsey/composer-install from 3 to 4 by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/30
+* Bump league/commonmark from 2.7.1 to 2.8.1 in the composer group across 1 directory by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/32
 
 **Full Changelog**: https://github.com/allnetru/laravel-sharding/compare/v0.1.5...v0.1.6
 
@@ -818,12 +824,12 @@ deployment with more than one process minting ids.
 ### What's Changed
 
 * chore: update CHANGELOG for v0.1.4 by @allnetru in https://github.com/allnetru/laravel-sharding/pull/21
-* Bump peter-evans/create-pull-request from 6 to 7 by @dependabot[bot] in https://github.com/allnetru/laravel-sharding/pull/22
+* Bump peter-evans/create-pull-request from 6 to 7 by @dependabot\[bot\] in https://github.com/allnetru/laravel-sharding/pull/22
 * Handle unique constraint violations across drivers by @allnetru in https://github.com/allnetru/laravel-sharding/pull/23
 
 ### New Contributors
 
-* @dependabot[bot] made their first contribution in https://github.com/allnetru/laravel-sharding/pull/22
+* @dependabot\[bot\] made their first contribution in https://github.com/allnetru/laravel-sharding/pull/22
 
 **Full Changelog**: https://github.com/allnetru/laravel-sharding/compare/v0.1.4...v0.1.5
 
@@ -850,13 +856,13 @@ deployment with more than one process minting ids.
 
 **Full Changelog**: https://github.com/allnetru/laravel-sharding/compare/v0.1.0...v0.1.1
 
-## [Unreleased]
+## \[Unreleased\]
 
 ### Added
 
 - Pending changes.
 
-## [0.1.0]
+## \[0.1.0\]
 
 ### Added
 
