@@ -5,6 +5,8 @@ namespace Allnetru\Sharding\Tests\Unit;
 use Allnetru\Sharding\IdGenerators\SnowflakeStrategy;
 use Allnetru\Sharding\IdGenerators\WorkerLease;
 use Allnetru\Sharding\Tests\TestCase;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Carbon;
@@ -75,11 +77,11 @@ class WorkerLeaseTest extends TestCase
         $lease = $this->lease(100);
         $workerId = $lease->workerId($this->options);
 
-        Carbon::setTestNow(Carbon::now()->addSeconds(45));
+        Carbon::setTestNow(Carbon::now()->addSeconds(40));
         $this->assertSame($workerId, $lease->workerId($this->options));
 
         // past the first term, kept by the renewal
-        Carbon::setTestNow(Carbon::now()->addSeconds(45));
+        Carbon::setTestNow(Carbon::now()->addSeconds(40));
         $this->assertTrue(Cache::store('array')->has('lease:' . $workerId));
     }
 
@@ -100,6 +102,43 @@ class WorkerLeaseTest extends TestCase
         $this->assertNotNull($again);
         $this->assertNotSame($workerId, $again);
         $this->assertSame('somebody else', Cache::store('array')->get('lease:' . $workerId));
+    }
+
+    /**
+     * Too near the end of a lease to read and then write its key safely, a
+     * process leaves the key alone and takes another number.
+     */
+    public function testALeaseNearItsEndIsGivenUpUntouched(): void
+    {
+        $lease = $this->lease(100);
+        $workerId = $lease->workerId($this->options);
+        $token = Cache::store('array')->get('lease:' . $workerId);
+
+        Carbon::setTestNow(Carbon::now()->addSeconds(50));
+        $again = $lease->workerId($this->options);
+
+        $this->assertNotNull($again);
+        $this->assertNotSame($workerId, $again);
+        $this->assertSame($token, Cache::store('array')->get('lease:' . $workerId), 'The old key was written to.');
+    }
+
+    public function testARenewalTheStoreRefusesIsALostLease(): void
+    {
+        $store = new class() extends ArrayStore {
+            public bool $refuse = false;
+
+            public function put($key, $value, $seconds)
+            {
+                return $this->refuse ? false : parent::put($key, $value, $seconds);
+            }
+        };
+        $lease = $this->lease(100, $this->factory(new CacheRepository($store)));
+        $workerId = $lease->workerId($this->options);
+
+        $store->refuse = true;
+        Carbon::setTestNow(Carbon::now()->addSeconds(40));
+
+        $this->assertNotSame($workerId, $lease->workerId($this->options));
     }
 
     public function testAForkedChildLeasesItsOwnAndLeavesTheParents(): void
@@ -205,6 +244,26 @@ class WorkerLeaseTest extends TestCase
             protected function processId(): int
             {
                 return $this->pid;
+            }
+        };
+    }
+
+    /**
+     * Cache stores that are all the one given.
+     *
+     * @param Repository $repository The store.
+     * @return CacheFactory
+     */
+    protected function factory(Repository $repository): CacheFactory
+    {
+        return new class($repository) implements CacheFactory {
+            public function __construct(protected Repository $repository)
+            {
+            }
+
+            public function store($name = null): Repository
+            {
+                return $this->repository;
             }
         };
     }

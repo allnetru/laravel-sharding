@@ -24,13 +24,18 @@ use Throwable;
  * sequence counter is: an instance would not outlive a request under Octane,
  * which resolves services on a fresh copy of the application each time.
  *
- * The number is claimed on the first id, kept for `ttl` seconds and renewed by
- * the next id minted after half of that has passed, so the store is asked once
- * per process and then once per half a lease, never per id. A process idle for
- * longer finds its lease expired before it mints again and claims anew, so an
- * id is never minted under a number somebody else may hold by then. A forked
- * child notices the process id changed and claims its own instead of sharing
- * its parent's. The number is given back when the process ends.
+ * The number is claimed on the first id and kept for `ttl` seconds, so the
+ * store is asked once per process and then once per half a lease, never per id.
+ * No cache contract compares and sets, so a lease is renewed — read, then
+ * written — only by an id minted between half and three quarters of its term:
+ * a quarter of it is then still left, and the key cannot run out between the
+ * read and the write unless the process stalls that long in between. Later
+ * than that the process does not touch the key at all: it lets it run out and
+ * claims another number before it mints, so an id is never minted under a
+ * number somebody else may hold by then. A write the store refuses is a lost
+ * lease too. A forked child notices the process id changed and claims its own
+ * instead of sharing its parent's. The number is given back when the process
+ * ends, by the same rule.
  *
  * When the store cannot be reached, or every number is taken, no lease is
  * returned and the strategy falls back to the host derived id; the failure is
@@ -77,6 +82,11 @@ class WorkerLease
      * When the lease is renewed by the next id, as a Unix time in seconds.
      */
     protected static float $renewAt = 0.0;
+
+    /**
+     * When the lease runs out in the store, as this process last wrote it.
+     */
+    protected static float $expiresAt = 0.0;
 
     /**
      * Until when a failed store is not asked again, as a Unix time in seconds.
@@ -137,7 +147,7 @@ class WorkerLease
         try {
             $store = $this->cache->store($options['store'] ?? null);
 
-            if (static::$workerId === null || !$this->renew($store, $ttl)) {
+            if (static::$workerId === null || !$this->renew($store, $ttl, $now)) {
                 $this->claim($store, $prefix, $ttl);
                 static::$store = $options['store'] ?? null;
             }
@@ -154,6 +164,7 @@ class WorkerLease
         }
 
         static::$renewAt = $now + $ttl / 2;
+        static::$expiresAt = $now + $ttl;
 
         return static::$workerId;
     }
@@ -166,6 +177,13 @@ class WorkerLease
     public function release(): void
     {
         if (static::$key === null || static::$owner !== $this->processId()) {
+            return;
+        }
+
+        // too close to running out to read and then delete safely: it runs out by itself
+        if (!$this->safeToTouch($this->now())) {
+            $this->forget();
+
             return;
         }
 
@@ -197,31 +215,43 @@ class WorkerLease
         static::$store = null;
         static::$key = null;
         static::$renewAt = 0.0;
+        static::$expiresAt = 0.0;
         static::$retryAt = 0.0;
     }
 
     /**
-     * Extend the lease held, if it is still this process's.
-     *
-     * Read and then written rather than compared and set, which no cache
-     * contract offers: the key cannot run out between the two, since it is
-     * renewed with half of its time left.
+     * Extend the lease held, if it is still this process's and a quarter of it is left.
      *
      * @param Repository $store Where the lease is kept.
      * @param int $ttl Lease length in seconds.
-     * @return bool False when the lease was lost.
+     * @param float $now The current time in seconds.
+     * @return bool False when the lease was given up or lost.
      */
-    protected function renew(Repository $store, int $ttl): bool
+    protected function renew(Repository $store, int $ttl, float $now): bool
     {
-        if (static::$key === null || $store->get(static::$key) !== static::$token) {
+        if (
+            static::$key === null
+            || !$this->safeToTouch($now)
+            || $store->get(static::$key) !== static::$token
+            || !$store->put(static::$key, static::$token, $ttl)
+        ) {
             $this->forget();
 
             return false;
         }
 
-        $store->put(static::$key, static::$token, $ttl);
-
         return true;
+    }
+
+    /**
+     * Whether a quarter of the lease is still left, so its key may be read and then written.
+     *
+     * @param float $now The current time in seconds.
+     * @return bool
+     */
+    protected function safeToTouch(float $now): bool
+    {
+        return $now < static::$expiresAt - (static::$expiresAt - static::$renewAt) / 2;
     }
 
     /**
@@ -270,6 +300,7 @@ class WorkerLease
         static::$store = null;
         static::$key = null;
         static::$renewAt = 0.0;
+        static::$expiresAt = 0.0;
     }
 
     /**
