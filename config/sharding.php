@@ -51,10 +51,27 @@ return [
         | Snowflake worker identity, 0..1023. Each process that mints ids must
         | have its own value: the sequence counter is per process, so two
         | processes sharing a worker id share a counter space and can collide.
-        | When unset the value is derived from hostname and pid, which is
-        | adequate for a single node but is a fallback, not a guarantee.
+        | A fixed value suits one process; with many, lease them below. When
+        | neither is set the value is derived from hostname and pid, which is
+        | a fallback, not a guarantee.
         */
         'worker_id' => env('SHARDING_WORKER_ID'),
+
+        /*
+        | Lease each process its own worker id from a cache store with an
+        | atomic add — redis, memcached, database, dynamodb. Used when
+        | `worker_id` is unset. Every process minting ids into the same tables
+        | must lease from the same store and prefix. A store that loses keys
+        | on restart frees the ids leased: pick one that keeps them, or keep
+        | the ttl short. Unreachable, the id is derived from the host as
+        | above and the store is asked again after `retry` seconds.
+        */
+        'worker_lease' => [
+            'store' => env('SHARDING_WORKER_LEASE_STORE'),
+            'ttl' => (int) env('SHARDING_WORKER_LEASE_TTL', 600),
+            'retry' => (int) env('SHARDING_WORKER_LEASE_RETRY', 30),
+            'prefix' => env('SHARDING_WORKER_LEASE_PREFIX', 'sharding:snowflake:worker:'),
+        ],
 
         /*
         | Snowflake epoch in milliseconds. Forty one bits cover about 69 years

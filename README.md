@@ -196,14 +196,34 @@ can produce the same identifier. On one shard that is a primary key violation;
 across shards it is a silent duplicate that later breaks `find()` and
 rebalancing.
 
+A fixed value fits one process, or a setup where something outside hands each
+process its own:
+
 ```dotenv
-# distinct per container, per app server, per queue worker host
 SHARDING_WORKER_ID=1
 ```
 
-Valid range is 0 to 1023. When the option is unset the worker id is derived
-from the hostname and the process id, which is adequate for a single node but
-is a fallback, not a guarantee.
+Valid range is 0 to 1023. One value in the environment is read by every process
+of a container — web workers, queue workers, scheduled commands — so where
+there are many, **lease the worker ids instead** from any cache store with an
+atomic `add()` (Redis, Memcached, the database, DynamoDB):
+
+```dotenv
+SHARDING_WORKER_LEASE_STORE=redis
+SHARDING_WORKER_LEASE_TTL=600
+```
+
+Each process claims a free id on its first insert and keeps it while it lives:
+the store is asked once, then once per half a lease, never per id. A process
+idle past its lease claims anew before it mints, a forked child claims its own,
+and the id is given back when the process ends. Every process minting into the
+same tables must lease from the same store and prefix
+(`SHARDING_WORKER_LEASE_PREFIX`). A fixed `worker_id`, when set, wins.
+
+When neither is set, or the lease store cannot be reached, the worker id is
+derived from the hostname and the process id — a fallback that keeps processes
+apart only by chance. An unreachable store is logged once and asked again after
+`SHARDING_WORKER_LEASE_RETRY` seconds.
 
 The epoch defaults to 2020-01-01 and 41 bits cover about 69 years from it.
 Changing `SHARDING_EPOCH_MS` on a populated database reorders identifiers, so
