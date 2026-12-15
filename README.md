@@ -216,8 +216,8 @@ SHARDING_WORKER_LEASE_TTL=600
 Each process claims a free id on its first insert and keeps it while it lives:
 the store is asked once, then once per half a lease, never per id. A process
 idle past its lease claims anew before it mints, a forked child claims its own,
-and the id is given back when the process ends. Every process minting into the
-same tables must lease from the same store and prefix
+and the id is given back a few seconds after the process ends. Every process
+minting into the same tables must lease from the same store and prefix
 (`SHARDING_WORKER_LEASE_PREFIX`). A fixed `worker_id`, when set, wins.
 
 When neither is set, or the lease store cannot be reached, the worker id is

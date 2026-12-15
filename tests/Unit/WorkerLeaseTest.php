@@ -150,13 +150,19 @@ class WorkerLeaseTest extends TestCase
         $this->assertTrue(Cache::store('array')->has('lease:' . $parent));
     }
 
-    public function testAReleasedLeaseFreesItsWorkerId(): void
+    /**
+     * Given back, a worker id is free a few seconds later, not at once: a
+     * process claiming it in the same millisecond would mint the last id again.
+     */
+    public function testAReleasedLeaseFreesItsWorkerIdAfterAHold(): void
     {
         $lease = $this->lease(100);
         $workerId = $lease->workerId($this->options);
 
         $lease->release();
+        $this->assertTrue(Cache::store('array')->has('lease:' . $workerId));
 
+        Carbon::setTestNow(Carbon::now()->addSeconds(WorkerLease::RELEASE_HOLD + 1));
         $this->assertFalse(Cache::store('array')->has('lease:' . $workerId));
     }
 

@@ -35,7 +35,9 @@ use Throwable;
  * number somebody else may hold by then. A write the store refuses is a lost
  * lease too. A forked child notices the process id changed and claims its own
  * instead of sharing its parent's. The number is given back when the process
- * ends, by the same rule.
+ * ends, by the same rule, and stays taken a few seconds more: a process that
+ * claimed it at once could otherwise mint in the same millisecond, from the
+ * same sequence, the id this one minted last.
  *
  * When the store cannot be reached, or every number is taken, no lease is
  * returned and the strategy falls back to the host derived id; the failure is
@@ -57,6 +59,13 @@ class WorkerLease
      * Default seconds before a store that failed is asked again.
      */
     public const DEFAULT_RETRY = 30;
+
+    /**
+     * Seconds a given back worker id stays taken, so the next process to claim it
+     * mints in a later millisecond than this one did, by a margin for clocks of
+     * different machines.
+     */
+    public const RELEASE_HOLD = 5;
 
     /**
      * Default prefix of the lease keys, followed by the worker id.
@@ -191,7 +200,7 @@ class WorkerLease
             $store = $this->cache->store(static::$store);
 
             if ($store->get(static::$key) === static::$token) {
-                $store->forget(static::$key);
+                $store->put(static::$key, static::$token, self::RELEASE_HOLD);
             }
         } catch (Throwable) {
             // the lease runs out by itself
