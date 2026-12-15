@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.11 - 2026-12-15
+
+### What's Changed
+
+* chore: update CHANGELOG for v0.6.10 by @allnetru in https://github.com/allnetru/laravel-sharding/pull/124
+* Lease each process its own Snowflake worker id from a cache store by @allnetru in https://github.com/allnetru/laravel-sharding/pull/125
+
+**Full Changelog**: https://github.com/allnetru/laravel-sharding/compare/v0.6.10...v0.6.11
+
 ## v0.6.10 - 2026-12-14
 
 ### Fixed
