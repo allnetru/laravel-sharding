@@ -245,6 +245,11 @@ The default `snowflake` generator produces sortable 64‑bit IDs. To use an auto
 sequence stored in the database, set `id_generator.default` to `sequence`.
 A table may override the generator via the `id_generator` option in its configuration.
 
+Snowflake keeps ids apart by a worker id each live process must hold alone, since
+the sequence counter lives in the process. Set `id_generator.worker_id` where one
+process mints ids, or `id_generator.worker_lease.store` to lease each process its
+own from a cache store — see `WorkerLease` and the README, «ID generation».
+
 ### Migrating data
 
 1. Add the new shard to `DB_SHARDS` and deploy.

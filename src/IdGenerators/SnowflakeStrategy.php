@@ -21,11 +21,16 @@ use InvalidArgumentException;
  * On one shard that surfaces as a primary key violation; across shards it is a
  * silent duplicate that later breaks `find()` and rebalancing.
  *
- * The sequence counter is per process. In a deployment with several processes
- * minting ids you must give each one a distinct `worker_id`, otherwise two
- * processes share a counter space and can collide. When the option is absent
- * the worker id is derived from the hostname and the process id, which is
- * adequate for a single node but is a fallback, not a guarantee.
+ * The sequence counter is per process, so every process minting ids needs a
+ * worker id no other live process holds. Three sources, in this order:
+ *
+ * - `worker_id`, fixed: right for one process, or where something outside
+ *   hands each process its own value;
+ * - `worker_lease.store`, a cache store each process leases its own id from,
+ *   see `WorkerLease`: right wherever one configured value is read by many
+ *   processes — web workers, queue workers, scheduled commands;
+ * - neither: derived from the hostname and the process id, a fallback that
+ *   keeps processes apart only by chance.
  */
 class SnowflakeStrategy implements Strategy
 {
@@ -133,7 +138,8 @@ class SnowflakeStrategy implements Strategy
     }
 
     /**
-     * Resolve the worker identifier, falling back to a host derived value.
+     * Resolve the worker identifier: the fixed one, a leased one, or one
+     * derived from the host.
      *
      * @param array<string, mixed> $config
      * @return int
@@ -143,6 +149,12 @@ class SnowflakeStrategy implements Strategy
         $configured = $config['worker_id'] ?? null;
 
         if ($configured === null) {
+            $lease = $config['worker_lease'] ?? [];
+
+            if (is_array($lease) && ($lease['store'] ?? null) !== null) {
+                return app(WorkerLease::class)->workerId($lease) ?? $this->deriveWorkerId();
+            }
+
             return $this->deriveWorkerId();
         }
 
@@ -162,9 +174,9 @@ class SnowflakeStrategy implements Strategy
     /**
      * Derive a worker identifier from the hostname and process id.
      *
-     * A fallback for single node setups. Distinct processes get distinct
-     * values only by chance, so multi node deployments must configure
-     * `worker_id` explicitly.
+     * A fallback: distinct processes get distinct values only by chance, so a
+     * deployment with several processes configures `worker_lease` or a
+     * `worker_id` of its own for each.
      *
      * @return int
      */
