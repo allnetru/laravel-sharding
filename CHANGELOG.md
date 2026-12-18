@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.12 - 2026-12-18
+
+### Fixed
+
+- **A keyed upsert runs on the shard its key names.** `Item::query()->where('tenant_id', $t)->upsert($rows, ['id'])` was refused unless the connection was pinned by hand with `onShardConnection()`, while a keyed read, delete or `transaction()` already went to the shard the key names. So application code that rebuilt a tenant's rows had to know shard names. `ShardBuilder::upsert()` now runs on that shard when the query's key pins exactly one and every row carries a shard key routing to it. Without a key, with a key spread over several shards, or with a row missing the key or hashing elsewhere, it is refused as before: such a row would be written where its key never reads it back.
+
 ## v0.6.11 - 2026-12-15
 
 ### What's Changed
