@@ -1945,18 +1945,27 @@ class ShardBuilder extends EloquentBuilder
     /**
      * @inheritdoc
      *
-     * Refused rather than fanned out. Every other write here repeats one
-     * statement on each shard, which works because the rows a shard owns are
-     * the rows it should change. An upsert does not fit that: each row belongs
-     * to whichever shard its key hashes to, so the statement would have to be
-     * split per row, and the uniqueness it turns on cannot be enforced across
-     * connections anyway — the conflicting row may sit on a shard this
-     * statement never reaches, and the upsert would insert a duplicate.
+     * Run on the one shard the query's key names, when every row's key names
+     * it too; refused otherwise rather than fanned out. Every other write here
+     * repeats one statement on each shard, which works because the rows a
+     * shard owns are the rows it should change. An upsert does not fit that:
+     * each row belongs to whichever shard its key hashes to, so the statement
+     * would have to be split per row, and the uniqueness it turns on cannot be
+     * enforced across connections anyway — the conflicting row may sit on a
+     * shard this statement never reaches, and the upsert would insert a
+     * duplicate. A key that pins one shard, held by every row, is one shard's
+     * statement, as it is for a read.
      */
     public function upsert(array $values, $uniqueBy, $update = null)
     {
         if ($this->singleConnection) {
             return parent::upsert($values, $uniqueBy, $update);
+        }
+
+        $shard = $this->keyedShard();
+
+        if ($shard !== null && $this->rowsBelongTo($values, $shard)) {
+            return (clone $this)->onShardConnection($shard)->upsert($values, $uniqueBy, $update);
         }
 
         throw new UnsupportedCrossShardQuery(sprintf(
@@ -1965,6 +1974,41 @@ class ShardBuilder extends EloquentBuilder
             . 'routes each of them, or pin the call with onShardConnection().',
             $this->getModel()::class,
         ));
+    }
+
+    /**
+     * Whether every row carries a shard key that routes to this shard.
+     *
+     * A row without the key, or with one hashing elsewhere, would be written
+     * where it does not belong and never be read back by its key.
+     *
+     * @param array<int|string, mixed> $values The rows, or one row.
+     * @param string $shard The shard the query names.
+     * @return bool
+     */
+    protected function rowsBelongTo(array $values, string $shard): bool
+    {
+        $model = $this->getModel();
+
+        if (!method_exists($model, 'getShardKey') || $values === []) {
+            return false;
+        }
+
+        $shardKey = $model->getShardKey();
+        $rows = is_array(reset($values)) ? $values : [$values];
+        $manager = app(ShardingManager::class);
+
+        foreach ($rows as $row) {
+            if (!is_array($row) || !array_key_exists($shardKey, $row) || $row[$shardKey] === null) {
+                return false;
+            }
+
+            if (($manager->connectionFor($model, $row[$shardKey])[0] ?? null) !== $shard) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
