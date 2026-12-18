@@ -195,6 +195,44 @@ class ShardWriteTest extends TestCase
         Ticket::query()->upsert([['id' => 9, 'tenant_id' => 1, 'value' => 9]], ['id'], ['value']);
     }
 
+    public function testAKeyedUpsertRunsOnTheShardItsKeyNames(): void
+    {
+        $shard = app(ShardingManager::class)->connectionFor(new Ticket(), 1)[0];
+        $other = $shard === 'shard_1' ? 'shard_2' : 'shard_1';
+        $before = $this->rowsOn($other);
+
+        Ticket::query()->where('tenant_id', 1)->upsert([
+            ['id' => 1, 'tenant_id' => 1, 'value' => 10],
+            ['id' => 9, 'tenant_id' => 1, 'value' => 9],
+        ], ['id'], ['value']);
+
+        $this->assertSame(10, DB::connection($shard)->table('tickets')->where('id', 1)->value('value'));
+        $this->assertSame(9, DB::connection($shard)->table('tickets')->where('id', 9)->value('value'));
+        $this->assertSame($before, $this->rowsOn($other));
+    }
+
+    public function testAKeyedUpsertWithARowOfAnotherShardIsRefused(): void
+    {
+        $manager = app(ShardingManager::class);
+        $shard = $manager->connectionFor(new Ticket(), 1)[0];
+        $elsewhere = 2;
+
+        while ($manager->connectionFor(new Ticket(), $elsewhere)[0] === $shard) {
+            $elsewhere++;
+        }
+
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        Ticket::query()->where('tenant_id', 1)->upsert([['id' => 9, 'tenant_id' => $elsewhere, 'value' => 9]], ['id'], ['value']);
+    }
+
+    public function testAKeyedUpsertWithARowMissingTheKeyIsRefused(): void
+    {
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        Ticket::query()->where('tenant_id', 1)->upsert([['id' => 9, 'value' => 9]], ['id'], ['value']);
+    }
+
     public function testAPinnedWriteKeepsTheOrdinaryBehaviour(): void
     {
         $touched = Ticket::query()->onShardConnection('shard_1')->where('value', '>', 0)->update(['value' => 99]);
