@@ -47,6 +47,13 @@ class ShardBuilder extends EloquentBuilder
     protected bool $readingSubqueryShard = false;
 
     /**
+     * The query this builder writes a nested condition of: the one that names the key.
+     *
+     * @var self<TModel>|null
+     */
+    protected ?self $nestedIn = null;
+
+    /**
      * Indicates whether the builder operates on a single shard connection.
      */
     protected bool $singleConnection = false;
@@ -446,6 +453,27 @@ class ShardBuilder extends EloquentBuilder
     /**
      * @inheritdoc
      *
+     * The builder a nested condition is written on is a new one, and the key
+     * stands on the query around it. It is told which query that is, so a
+     * subquery inside `where(fn ($query) => ...)` finds the shard the way one
+     * outside does. `orWhere()` and `whereNot()` come through here as well.
+     */
+    public function where($column, $operator = null, $value = null, $boolean = 'and')
+    {
+        if (!$column instanceof Closure || $operator !== null) {
+            // as many arguments as were given: two mean an equality, and Laravel tells by the count
+            return parent::where(...func_get_args());
+        }
+
+        return parent::where(function (self $nested) use ($column): void {
+            $nested->nestedIn = $this;
+            $column($nested);
+        }, null, null, $boolean);
+    }
+
+    /**
+     * @inheritdoc
+     *
      * A subquery on the shard this query's key names is handed over with the
      * base builder standing on that shard for the call. The subquery answers
      * `getConnection()` through `toBase()`, keyed, while the base builder
@@ -490,15 +518,7 @@ class ShardBuilder extends EloquentBuilder
             return null;
         }
 
-        // the key is read through the model's scopes, and a scope may carry a subquery of its own: on the clones
-        // that reading makes, the flag is already set, so the scope's call is forwarded as it always was
-        $this->readingSubqueryShard = true;
-
-        try {
-            $shard = $this->keyedShard();
-        } finally {
-            $this->readingSubqueryShard = false;
-        }
+        $shard = $this->shardForSubquery();
 
         foreach ($subqueries as $subquery) {
             // connections are held once each by the manager, so the same shard is the same object
@@ -508,6 +528,28 @@ class ShardBuilder extends EloquentBuilder
         }
 
         return null;
+    }
+
+    /**
+     * The shard a subquery of this query may stand on: the one its own key names, or the key of the query it is nested in.
+     *
+     * @return string|null
+     */
+    protected function shardForSubquery(): ?string
+    {
+        if ($this->readingSubqueryShard) {
+            return null;
+        }
+
+        // the key is read through the model's scopes, and a scope may carry a subquery of its own: on the clones
+        // that reading makes, the flag is already set, so the scope's call is forwarded as it always was
+        $this->readingSubqueryShard = true;
+
+        try {
+            return $this->keyedShard() ?? $this->nestedIn?->shardForSubquery();
+        } finally {
+            $this->readingSubqueryShard = false;
+        }
     }
 
     /**

@@ -789,6 +789,14 @@ Three more consequences worth knowing:
   came back empty. A query that names no key has no one connection to go to
   and still gets the default one — reading it there sees that shard alone,
   so fan it out through the methods above instead.
+- **A keyed subquery runs beside its outer query when both name the same
+  shard.** `whereIn('id', Item::query()->where('tenant_id', $t)->select('plot_id'))`
+  works at the top level of the query since v0.6.10 and inside
+  `where(fn ($query) => ...)`, `orWhere()` and `whereNot()` since v0.6.13. Name
+  the key before the condition: a subquery is compiled the moment it is added,
+  and a key added later is not there to be read. A subquery of another shard
+  is left as Laravel writes it, with the other database's name before the
+  table.
 - **A correlated subquery is right on a colocated relation, and refused
   otherwise.** `whereHas`, `has`, `doesntHave`, `withCount` and `withSum`
   compile into a subquery that runs on the shard the outer row is on. When the
