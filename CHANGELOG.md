@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.13 - 2026-12-22
+
+### Fixed
+
+- **A keyed subquery inside a nested condition runs on the shard of the query around it.** `Plot::query()->where('tenant_id', $t)->where(fn ($query) => $query->where('state', 1)->orWhereIn('id', Item::query()->where('tenant_id', $t)->select('plot_id')))` failed on any shard but the default one: Eloquent writes a nested condition on a new builder, the key stands on the outer query, and Laravel prefixed the subquery's table with the shard's database name (SQLSTATE 42P01 on PostgreSQL). v0.6.10 had fixed the top level only. `ShardBuilder::where()` now tells the nested builder which query it is nested in, at any depth, `orWhere()` and `whereNot()` included. Ordinary nested conditions read no key and cost nothing more; a subquery of another shard compiles as before.
+
 ## v0.6.12 - 2026-12-18
 
 ### Fixed
