@@ -3,6 +3,7 @@
 namespace Allnetru\Sharding\Tests\Unit;
 
 use Allnetru\Sharding\Models\Concerns\Shardable;
+use Allnetru\Sharding\ShardBuilder;
 use Allnetru\Sharding\ShardingManager;
 use Allnetru\Sharding\Tests\TestCase;
 use Illuminate\Database\Eloquent\Builder;
@@ -97,6 +98,57 @@ class ShardSubqueryTest extends TestCase
         $this->assertSame([1], array_map('intval', $ids));
     }
 
+    public function testAKeyedSubqueryInsideANestedConditionRunsThereToo(): void
+    {
+        $tenant = $this->tenantAway();
+        $named = static fn (): Builder => SubqueryPlotItem::query()->where('tenant_id', $tenant)->select('plot_id');
+
+        $either = SubqueryPlot::query()
+            ->where('tenant_id', $tenant)
+            ->where(static fn (Builder $nested): Builder => $nested->where('id', 7)->orWhereIn('id', $named()));
+        $deeper = SubqueryPlot::query()
+            ->where('tenant_id', $tenant)
+            ->where('id', '>', 0)
+            ->where(static fn (Builder $nested): Builder => $nested->where('id', 7)->orWhere(static fn (Builder $inner): Builder => $inner->whereIn('id', $named())));
+        $not = SubqueryPlot::query()
+            ->where('tenant_id', $tenant)
+            ->whereNot(static fn (Builder $nested): Builder => $nested->whereIn('id', $named()));
+
+        $this->assertSame([1], array_map('intval', $either->pluck('id')->all()));
+        $this->assertSame([1], array_map('intval', $deeper->pluck('id')->all()));
+        $this->assertSame([2], array_map('intval', $not->pluck('id')->all()));
+    }
+
+    public function testANestedConditionOfAPinnedQueryRunsOnItsShard(): void
+    {
+        $tenant = $this->tenantAway();
+        $shard = app(ShardingManager::class)->connectionFor(new SubqueryPlot(), $tenant)[0];
+
+        /** @var ShardBuilder<SubqueryPlot> $query */
+        $query = SubqueryPlot::query();
+        $ids = $query->onShardConnection($shard)
+            ->where(static fn (Builder $nested): Builder => $nested->whereIn('id', SubqueryPlotItem::query()->where('tenant_id', $tenant)->select('plot_id')))
+            ->pluck('id')
+            ->all();
+
+        $this->assertSame([1], array_map('intval', $ids));
+    }
+
+    public function testANestedSubqueryOfAnotherShardIsLeftAsItWas(): void
+    {
+        $tenant = $this->tenantAway();
+        $default = (new SubqueryPlot())->getConnectionName();
+        $other = collect(range(1, 100))->first(fn (int $one): bool => app(ShardingManager::class)->connectionFor(new SubqueryPlot(), $one)[0] === $default);
+        $subquery = SubqueryPlotItem::query()->where('tenant_id', $tenant)->select('plot_id');
+
+        // the outer query stands on the default shard and the subquery away from it: two databases, and the SQL says so
+        $sql = SubqueryPlot::query()->where('tenant_id', $other)->where(static fn (Builder $nested): Builder => $nested->whereIn('id', $subquery))->toBase()->toSql();
+
+        $away = app(ShardingManager::class)->connectionFor(new SubqueryPlot(), $tenant)[0];
+
+        $this->assertStringContainsString(DB::connection($away)->getDatabaseName(), $sql);
+    }
+
     public function testTheOuterQueryKeepsItsOwnConnectionAfterwards(): void
     {
         $tenant = $this->tenantAway();
@@ -117,6 +169,13 @@ class ShardSubqueryTest extends TestCase
         $ids = ScopedSubqueryPlot::query()->where('tenant_id', $tenant)->pluck('id')->all();
 
         $this->assertSame([1], array_map('intval', $ids));
+    }
+
+    public function testAGlobalScopeNestingASubqueryDoesNotResolveItselfForeverEither(): void
+    {
+        $tenant = $this->tenantAway();
+
+        $this->assertSame([1], array_map('intval', NestedScopedSubqueryPlot::query()->where('tenant_id', $tenant)->pluck('id')->all()));
     }
 
     public function testASubqueryOfNoKeyIsLeftAsItWas(): void
@@ -154,6 +213,20 @@ class ScopedSubqueryPlot extends SubqueryPlot
 
             if ($tenant !== null) {
                 $query->whereIn('id', SubqueryPlotItem::query()->where('tenant_id', $tenant)->select('plot_id'));
+            }
+        });
+    }
+}
+
+class NestedScopedSubqueryPlot extends SubqueryPlot
+{
+    protected static function booted(): void
+    {
+        static::addGlobalScope('with_items', static function (Builder $query): void {
+            $tenant = collect($query->getQuery()->wheres)->firstWhere('column', 'tenant_id')['value'] ?? null;
+
+            if ($tenant !== null) {
+                $query->where(static fn (Builder $nested): Builder => $nested->whereIn('id', SubqueryPlotItem::query()->where('tenant_id', $tenant)->select('plot_id')));
             }
         });
     }
