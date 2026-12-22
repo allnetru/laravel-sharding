@@ -461,7 +461,8 @@ class ShardBuilder extends EloquentBuilder
     public function where($column, $operator = null, $value = null, $boolean = 'and')
     {
         if (!$column instanceof Closure || $operator !== null) {
-            return parent::where($column, $operator, $value, $boolean);
+            // as many arguments as were given: two mean an equality, and Laravel tells by the count
+            return parent::where(...func_get_args());
         }
 
         return parent::where(function (self $nested) use ($column): void {

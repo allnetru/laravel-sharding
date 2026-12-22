@@ -119,6 +119,15 @@ class ShardSubqueryTest extends TestCase
         $this->assertSame([2], array_map('intval', $not->pluck('id')->all()));
     }
 
+    public function testAPlainConditionIsForwardedWithAsManyArgumentsAsItWasGiven(): void
+    {
+        // an operator's sign given as the value to compare with
+        $query = SubqueryPlot::query()->where('sign', '<')->orWhere('sign', '=');
+
+        $this->assertSame(['<', '='], array_slice($query->getQuery()->getBindings(), 0, 2));
+        $this->assertStringContainsString('"sign" = ? or "sign" = ?', $query->getQuery()->toSql());
+    }
+
     public function testANestedConditionOfAPinnedQueryRunsOnItsShard(): void
     {
         $tenant = $this->tenantAway();
