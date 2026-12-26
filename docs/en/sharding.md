@@ -722,6 +722,18 @@ $team = Organization::firstOrCreate(['slug' => 'acme'], ['name' => 'Acme']);
 Organization::updateOrCreate(['slug' => 'acme'], ['status' => 'partner']);
 ```
 
+A shard key is generated only when it is missing — `null` or an empty string.
+Zero is a key like any other: a table keyed by an optional owner stores `0`
+for «nobody», since a shard key cannot be null, and the row is written under
+that key and found by it.
+
+One strategy cannot take such a key. `db_range` counts its ranges from one —
+`[1, size]`, `[size + 1, 2 × size]` — and `shard_ranges` stores their bounds
+unsigned, so a key below one lies in no range: it is routed by the first
+range's hash and is left behind when that range is rebalanced. Give a table
+that stores `0` or a negative key a hashing strategy, `hash` or
+`db_hash_range`, where every key hashes alike.
+
 ### Relationships
 
 `Shardable` models support cross-shard relationships. `belongsTo`, `hasOne`,

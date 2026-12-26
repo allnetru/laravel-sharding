@@ -283,7 +283,9 @@ trait Shardable
         $keyName = $this->getShardKey();
         $key = $this->getAttribute($keyName);
 
-        if (!$key) {
+        // null and '' only: 0 is a key like any other, and replacing it with
+        // a generated one writes the row under a key nobody asked for
+        if ($key === null || $key === '') {
             $key = app(IdGenerator::class)->generate($this);
             $this->setAttribute($keyName, $key);
         }
@@ -550,7 +552,8 @@ trait Shardable
         $keyName = $this->getShardKey();
         $key = $this->getAttribute($keyName);
 
-        if (!$key) {
+        // a key of 0 names a shard as any other does
+        if ($key === null || $key === '') {
             $names = array_keys((array) $manager->connectionsFor($this));
 
             return $names[0] ?? parent::getConnectionName();
