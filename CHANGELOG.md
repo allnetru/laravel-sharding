@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.15 - 2026-12-26
+
+### Fixed
+
+- **An upsert is not split on MySQL or MariaDB.** 0.6.14 sent each row of an unkeyed upsert to the shard its key names when `uniqueBy` carried the shard key. Those two drivers do not read `uniqueBy`: `on duplicate key update` turns on any unique index of the table, so a row could collide by its primary key with a row of another key on the shard it was sent to, and overwrite it. Such an upsert is refused there again, as before 0.6.14. An upsert whose query names one shard is that shard's statement and is untouched.
+- **An upsert is not split while a rebalance moves rows.** With `sharding.pin_by_key` off, the row a new one would collide with may still lie on the shard its key is leaving.
+- **Groups named by bytes keep apart.** A grouped read put together across shards matched a group's parts by a JSON encoding of what names the group. Bytes that are no UTF-8 — a UUID kept as binary — all encoded to `false`, and unrelated groups were added into one. The identity is serialised now.
+- **Sums of a grouped read are exact.** The parts were added with `+`, which turns a decimal string into a float: `'9007199254740992.01' + '0.01'` lost the hundredth. Integers add as integers and are written out past `PHP_INT_MAX`, floats add as floats, and a decimal is added digit by digit as the driver wrote it.
+- **A group selected under an alias is told by it.** `groupBy('source')->selectRaw('source as label, sum(credits) as total')` threw that `source` was not selected.
+- **The columns given to `distinct()` decide what a distinct count counts.** `distinct('letter_id')->count('user_id')` compiles to `count(distinct letter_id)`, and passed as a count of the shard key. It is refused.
+- **A distinct count of the shard key, and a group by it, are not trusted while a rebalance moves rows.** Rows are moved one at a time, so a key can lie on two shards: the count is refused in that window, and a group by the key is put together from its parts like any other.
+
+### Changed
+
+- **`min` and `max` of a grouped read are chosen only between numbers.** A string is refused with `UnsupportedCrossShardQuery`: a decimal and a date arrive as strings, a text column holding «10» and «2» orders them as text while PHP compares them as numbers, and a collation orders words as its language does. Take the extreme of a number — `min(extract(epoch from created_at))`. 0.6.14 compared such parts in PHP.
+
 ## v0.6.14 - 2026-12-26
 
 ### Added
