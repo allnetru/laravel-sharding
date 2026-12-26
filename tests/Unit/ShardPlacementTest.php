@@ -119,6 +119,48 @@ class ShardPlacementTest extends TestCase
     }
 
     /**
+     * A shard key of zero is a key, kept as given and placed by it.
+     *
+     * A truthiness check took it for a missing one: the row was written under
+     * a generated key instead, on that key's shard, and a read by the key it
+     * was given found nothing. Zero is what a table keyed by an optional
+     * owner stores for «nobody» — a queue of the platform's own beside the
+     * queues of its companies — since a shard key cannot be null.
+     *
+     * @return void
+     */
+    public function testAZeroShardKeyIsKeptAndPlacesTheRow(): void
+    {
+        $row = PlacedColoRow::create(['tenant_id' => 0]);
+
+        $this->assertSame(0, (int) $row->tenant_id, 'the zero key was replaced');
+        $this->assertPlacedByItsKey(PlacedColoRow::class, 'placed_colo', 0, (int) $row->id);
+        $this->assertSame((int) $row->id, (int) PlacedColoRow::query()->where('tenant_id', 0)->value('id'));
+
+        $own = PlacedRow::create(['id' => 0, 'value' => 7]);
+
+        $this->assertSame(0, (int) $own->id, 'the zero key was replaced');
+        $this->assertPlacedByItsKey(PlacedRow::class, 'placed', 0, 0);
+    }
+
+    /**
+     * A model carrying a zero key answers with that key's connection.
+     *
+     * @return void
+     */
+    public function testAModelWithAZeroKeyNamesItsShard(): void
+    {
+        $expected = app(ShardingManager::class)->connectionFor(new PlacedColoRow(), 0)[0];
+
+        $row = new PlacedColoRow();
+        $row->tenant_id = 0;
+
+        // not the first configured connection, which is what a model with no key at all is answered with
+        $this->assertNotSame('shard_1', $expected, 'the fixture no longer tells a zero key from a missing one');
+        $this->assertSame($expected, $row->getConnectionName());
+    }
+
+    /**
      * Saving a model built by hand places it the same way.
      *
      * This path was already right, and the test is here so it stays right:
