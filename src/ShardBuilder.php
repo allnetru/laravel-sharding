@@ -1987,21 +1987,33 @@ class ShardBuilder extends EloquentBuilder
     /**
      * @inheritdoc
      *
-     * Run on the one shard the query's key names, when every row's key names
-     * it too; refused otherwise rather than fanned out. Every other write here
-     * repeats one statement on each shard, which works because the rows a
-     * shard owns are the rows it should change. An upsert does not fit that:
-     * each row belongs to whichever shard its key hashes to, so the statement
-     * would have to be split per row, and the uniqueness it turns on cannot be
-     * enforced across connections anyway — the conflicting row may sit on a
-     * shard this statement never reaches, and the upsert would insert a
-     * duplicate. A key that pins one shard, held by every row, is one shard's
-     * statement, as it is for a read.
+     * An upsert turns on a conflict, and a conflict is found only on the
+     * connection the statement runs on. So it runs where the row it could
+     * collide with is certain to be, in one of two shapes, and is refused in
+     * every other rather than fanned out.
+     *
+     * The query's key names one shard and every row's key names it too: one
+     * shard's statement, as it is for a read.
+     *
+     * Or the conflict itself names the shard key — `uniqueBy` carries it. Two
+     * rows that collide on such a conflict hold the same key, so they belong
+     * to the same shard: each row goes to the shard its key names and the
+     * statement is repeated per shard, on that shard's rows alone. This is
+     * the one case where splitting the statement loses nothing.
+     *
+     * A conflict that does not name the key cannot be split: the row it
+     * would collide with may sit on a shard this row's statement never
+     * reaches, and the upsert would insert a duplicate.
      */
     public function upsert(array $values, $uniqueBy, $update = null)
     {
         if ($this->singleConnection) {
             return parent::upsert($values, $uniqueBy, $update);
+        }
+
+        // nothing to write is nothing to place, as it is for Eloquent's own
+        if ($values === []) {
+            return 0;
         }
 
         $shard = $this->keyedShard();
@@ -2010,12 +2022,71 @@ class ShardBuilder extends EloquentBuilder
             return (clone $this)->onShardConnection($shard)->upsert($values, $uniqueBy, $update);
         }
 
+        // a query that names a shard is taken at its word: rows of another one are refused, not sent elsewhere
+        $placed = $shard === null ? $this->rowsByShard($values, (array) $uniqueBy) : null;
+
+        if ($placed !== null) {
+            $tasks = [];
+
+            foreach ($placed as $name => $rows) {
+                $tasks[$name] = fn (): int => (int) $this->replicateForConnection($name)->upsert($rows, $uniqueBy, $update);
+            }
+
+            return (int) array_sum(CoroutineDispatcher::run($tasks));
+        }
+
         throw new UnsupportedCrossShardQuery(sprintf(
-            '%s::upsert() cannot be spread across shards: each row belongs to the shard its key hashes to, and the '
-            . 'conflicting row may live on a shard this statement never reaches. Save the models one by one, which '
-            . 'routes each of them, or pin the call with onShardConnection().',
+            '%s::upsert() cannot be spread across shards: the conflict it turns on does not name the shard key, so '
+            . 'the conflicting row may live on a shard this statement never reaches. Put the shard key into '
+            . 'uniqueBy and into every row, which sends each row to its own shard; save the models one by one; or '
+            . 'pin the call with onShardConnection().',
             $this->getModel()::class,
         ));
+    }
+
+    /**
+     * The rows of an upsert gathered by the shard each one's key names.
+     *
+     * Null when they cannot be: the conflict does not carry the shard key,
+     * or a row does not carry it.
+     *
+     * @param array<int|string, mixed> $values The rows, or one row.
+     * @param list<string> $uniqueBy The columns the conflict turns on.
+     * @return array<string, list<array<string, mixed>>>|null
+     */
+    protected function rowsByShard(array $values, array $uniqueBy): ?array
+    {
+        $model = $this->getModel();
+
+        if (!method_exists($model, 'getShardKey') || $values === []) {
+            return null;
+        }
+
+        $shardKey = $model->getShardKey();
+
+        if (!in_array($shardKey, array_map(fn (mixed $column): string => $this->bareColumn((string) $column), $uniqueBy), true)) {
+            return null;
+        }
+
+        $rows = is_array(reset($values)) ? $values : [$values];
+        $manager = app(ShardingManager::class);
+        $placed = [];
+
+        foreach ($rows as $row) {
+            if (!is_array($row) || !array_key_exists($shardKey, $row) || $row[$shardKey] === null) {
+                return null;
+            }
+
+            $shard = $manager->connectionFor($model, $row[$shardKey])[0] ?? null;
+
+            if ($shard === null) {
+                return null;
+            }
+
+            $placed[$shard][] = $row;
+        }
+
+        return $placed;
     }
 
     /**

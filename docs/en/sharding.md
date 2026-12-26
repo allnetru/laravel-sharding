@@ -590,10 +590,28 @@ to the shard key would leave the row on a shard its key no longer points at,
 where later reads would never look for it — delete it and create it again
 instead.
 
-`upsert()` is refused outright: each row belongs to the shard its key hashes
-to, so the statement would have to be split per row, and the conflicting row it
-turns on may live on a shard the statement never reaches. Save the models one
-by one, which routes each of them.
+`upsert()` turns on a conflict, and a conflict is found only on the connection
+the statement runs on. So it runs where the row it could collide with is
+certain to be, in one of two shapes:
+
+```php
+// the query names one shard, and every row's key names it too
+Ticket::where('tenant_id', 7)->upsert($rowsOfTenantSeven, ['id'], ['status']);
+
+// the conflict names the shard key: each row goes to the shard its key names
+Ticket::query()->upsert($rowsOfManyTenants, ['tenant_id', 'number'], ['status']);
+```
+
+The second is the one case where splitting the statement loses nothing: two
+rows that collide on a conflict carrying the shard key hold the same key, so
+they belong to the same shard. The statement is repeated per shard on that
+shard's rows alone — not one transaction, like every cross-shard write.
+
+Anything else is refused: a conflict that does not name the key cannot be
+split, because the row it would collide with may live on a shard this row's
+statement never reaches, and the upsert would insert a duplicate. A query that
+names a shard is taken at its word too — rows of another one are refused, not
+sent elsewhere. Save the models one by one, which routes each of them.
 
 ### Streaming and plucking
 
