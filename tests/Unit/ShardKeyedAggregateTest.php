@@ -102,6 +102,44 @@ class ShardKeyedAggregateTest extends TestCase
         KeyedLetter::query()->distinct()->count('letter_id');
     }
 
+    /**
+     * A distinct count of the shard key adds up, with no key given.
+     *
+     * Every row of one key lies on one shard, so no shard counts a key
+     * another one counted: «how many people wrote», asked of a table keyed by
+     * the person, is the sum of what the shards answer.
+     *
+     * @return void
+     */
+    public function testADistinctCountOfTheShardKeyAddsUpAcrossShards(): void
+    {
+        [$mine, $other] = $this->shardsOf(7);
+
+        // a second person beside each, so each shard has more than one to count
+        DB::connection($mine)->table('letters')->insert(['id' => 5, 'user_id' => $this->keyOn($mine, 7), 'letter_id' => 300]);
+        DB::connection($other)->table('letters')->insert(['id' => 6, 'user_id' => $this->keyOn($other, 8), 'letter_id' => 300]);
+
+        $this->assertSame(4, KeyedLetter::query()->distinct()->count('user_id'));
+        $this->assertSame(4, KeyedLetter::query()->distinct('user_id')->count());
+        $this->assertSame(4, KeyedLetter::query()->distinct()->count('letters.user_id'));
+        $this->assertSame(3, KeyedLetter::query()->where('letter_id', '!=', 200)->where('id', '!=', 5)->distinct()->count('user_id'));
+    }
+
+    public function testADistinctCountOfTheKeyBesideAnotherColumnIsRefused(): void
+    {
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        KeyedLetter::query()->distinct()->count(['user_id', 'letter_id']);
+    }
+
+    public function testADistinctSumOfTheShardKeyIsStillRefused(): void
+    {
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        // a sum of distinct keys happens to add up too, and is nobody's question: only the count is let through
+        KeyedLetter::query()->distinct()->sum('user_id');
+    }
+
     public function testARebalanceLeavesTheKeyedDistinctCountRefused(): void
     {
         /*
@@ -113,6 +151,22 @@ class ShardKeyedAggregateTest extends TestCase
         $this->expectException(UnsupportedCrossShardQuery::class);
 
         KeyedLetter::query()->where('user_id', 7)->distinct()->count('letter_id');
+    }
+
+    /**
+     * A key other than the one given that the same shard holds.
+     *
+     * @param string $shard
+     * @param int $besides
+     * @return int
+     */
+    protected function keyOn(string $shard, int $besides): int
+    {
+        for ($key = 100; ; $key++) {
+            if ($key !== $besides && app(ShardingManager::class)->connectionFor(new KeyedLetter(), $key)[0] === $shard) {
+                return $key;
+            }
+        }
     }
 
     /**

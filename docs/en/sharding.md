@@ -492,6 +492,15 @@ and combined: counts and sums add up, the smallest of the smallest is the
 smallest, and one shard saying yes is enough for `exists`. Replica rows are
 excluded, so a row copied onto a second shard is not counted twice.
 
+A distinct count is refused, as below, with one exception that does add up:
+**a count of the shard key**. Every row of one key lies on one shard, so no
+shard counts a key another one counted, and «how many people», asked of a
+table keyed by the person, is the sum of what the shards answer:
+
+```php
+Spending::query()->where('day', '>=', $since)->distinct()->count('user_id');
+```
+
 `avg` is deliberately not the average of the shard averages — that is only the
 average when every shard holds the same number of rows. The sums and the counts
 are collected and divided once, and the divisor counts the column rather than
