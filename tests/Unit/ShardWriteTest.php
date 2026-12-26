@@ -37,9 +37,12 @@ class ShardWriteTest extends TestCase
             Schema::connection($connection)->create('tickets', function (Blueprint $table): void {
                 $table->unsignedBigInteger('id')->primary();
                 $table->unsignedBigInteger('tenant_id')->nullable();
+                // a name of the row's own inside its tenant: the conflict an upsert spread by its rows' keys turns on
+                $table->string('code')->nullable();
                 $table->integer('value');
                 $table->boolean('is_replica')->default(false);
                 $table->timestamp('deleted_at')->nullable();
+                $table->unique(['tenant_id', 'code']);
             });
         }
 
@@ -224,6 +227,83 @@ class ShardWriteTest extends TestCase
         $this->expectException(UnsupportedCrossShardQuery::class);
 
         Ticket::query()->where('tenant_id', 1)->upsert([['id' => 9, 'tenant_id' => $elsewhere, 'value' => 9]], ['id'], ['value']);
+    }
+
+    /**
+     * A conflict that names the shard key sends each row to its own shard.
+     *
+     * Rows that collide on such a conflict share the key, so they share the
+     * shard: the statement split by shard finds every conflict it could.
+     *
+     * @return void
+     */
+    public function testAnUpsertWhoseConflictNamesTheShardKeyGoesToEachRowsShard(): void
+    {
+        $manager = app(ShardingManager::class);
+        $home = fn (int $tenant): string => $manager->connectionFor(new Ticket(), $tenant)[0];
+
+        // the fixture's rows, moved to where their keys name: the upsert has to find them there
+        DB::connection('shard_1')->table('tickets')->delete();
+        DB::connection('shard_2')->table('tickets')->delete();
+        DB::connection($home(1))->table('tickets')->insert(['id' => 1, 'tenant_id' => 1, 'code' => 'a', 'value' => 1]);
+        DB::connection($home(2))->table('tickets')->insert(['id' => 2, 'tenant_id' => 2, 'code' => 'a', 'value' => 2]);
+
+        $tenants = [1, 2, 3, 4, 5, 6];
+        $this->assertCount(2, array_unique(array_map($home, $tenants)), 'the fixture no longer spreads its tenants over both shards');
+
+        $rows = [];
+
+        foreach ($tenants as $tenant) {
+            // the same name in every tenant: it collides inside its own tenant only
+            $rows[] = ['id' => $tenant + 100, 'tenant_id' => $tenant, 'code' => 'a', 'value' => $tenant * 10];
+        }
+
+        Ticket::query()->upsert($rows, ['tenant_id', 'code'], ['value']);
+
+        foreach ($tenants as $tenant) {
+            $other = $home($tenant) === 'shard_1' ? 'shard_2' : 'shard_1';
+
+            $this->assertSame($tenant * 10, (int) DB::connection($home($tenant))->table('tickets')->where('tenant_id', $tenant)->value('value'));
+            $this->assertFalse(DB::connection($other)->table('tickets')->where('tenant_id', $tenant)->exists(), 'a row was written off its shard');
+        }
+
+        // the two that were there were updated in place, not doubled
+        $this->assertSame(6, $this->rowsOn('shard_1') + $this->rowsOn('shard_2'));
+        $this->assertSame(1, (int) DB::connection($home(1))->table('tickets')->where('tenant_id', 1)->value('id'));
+        $this->assertSame(2, (int) DB::connection($home(2))->table('tickets')->where('tenant_id', 2)->value('id'));
+    }
+
+    public function testASpreadUpsertOfOneRowAndOfNothing(): void
+    {
+        Ticket::query()->upsert(['id' => 9, 'tenant_id' => 5, 'code' => 'a', 'value' => 9], ['tenant_id', 'code'], ['value']);
+
+        $shard = app(ShardingManager::class)->connectionFor(new Ticket(), 5)[0];
+
+        $this->assertSame(9, (int) DB::connection($shard)->table('tickets')->where('id', 9)->value('value'));
+        $this->assertSame(0, Ticket::query()->upsert([], ['tenant_id', 'code'], ['value']));
+    }
+
+    public function testASpreadUpsertWithARowMissingTheKeyIsRefused(): void
+    {
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        Ticket::query()->upsert([['id' => 8, 'tenant_id' => 1, 'code' => 'a', 'value' => 8], ['id' => 9, 'code' => 'b', 'value' => 9]], ['tenant_id', 'code'], ['value']);
+    }
+
+    public function testAKeyedUpsertIsNotSpreadToTheShardsOfForeignRows(): void
+    {
+        $manager = app(ShardingManager::class);
+        $shard = $manager->connectionFor(new Ticket(), 1)[0];
+        $elsewhere = 2;
+
+        while ($manager->connectionFor(new Ticket(), $elsewhere)[0] === $shard) {
+            $elsewhere++;
+        }
+
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        // the query said tenant 1; the conflict naming the key does not turn that into «wherever the rows belong»
+        Ticket::query()->where('tenant_id', 1)->upsert([['id' => 9, 'tenant_id' => $elsewhere, 'code' => 'a', 'value' => 9]], ['tenant_id', 'code'], ['value']);
     }
 
     public function testAKeyedUpsertWithARowMissingTheKeyIsRefused(): void
