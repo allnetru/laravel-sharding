@@ -509,6 +509,15 @@ Organization::groupBy('x')->having(...)->sum('y');
 Pin such a query with `onShardConnection()`, or give it its shard key, and it
 runs as ordinary Eloquent on the one shard that owns the answer.
 
+One distinct count does add up: **a count of the shard key**. Every row of one
+key lies on one shard, so no shard counts a key another one counted, and «how
+many people», asked of a table keyed by the person, is the sum of what the
+shards answer:
+
+```php
+Spending::query()->where('day', '>=', $since)->distinct()->count('user_id');
+```
+
 #### Raw aggregates
 
 A select made only of aggregates and with no `group by` answers one row:

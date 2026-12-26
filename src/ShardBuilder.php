@@ -15,6 +15,7 @@ use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Pagination\Paginator;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
@@ -1655,7 +1656,7 @@ class ShardBuilder extends EloquentBuilder
             return parent::count($columns);
         }
 
-        $this->refuseUncombinableAggregate('count');
+        $this->refuseUncombinableAggregate('count', $columns);
 
         return (int) array_sum($this->runOnConnections(
             fn (string $name): int => (int) $this->replicateForConnection($name)->count($columns),
@@ -1821,12 +1822,18 @@ class ShardBuilder extends EloquentBuilder
      * question as asked — and refusing it turned `where('user_id', 5)
      * ->distinct()->count('letter_id')` into an error for no reason.
      *
+     * One distinct aggregate does add up: a count of the shard key. Every row
+     * of one key lies on one shard, so no shard counts a key another one
+     * counted, and «how many people», asked of a table keyed by the person,
+     * is the sum of what the shards answer.
+     *
      * @param string $method
+     * @param mixed $columns What a count counts, when the method is one.
      * @return void
      *
      * @throws UnsupportedCrossShardQuery
      */
-    protected function refuseUncombinableAggregate(string $method): void
+    protected function refuseUncombinableAggregate(string $method, mixed $columns = null): void
     {
         if ($this->readsOneShard()) {
             return;
@@ -1837,7 +1844,7 @@ class ShardBuilder extends EloquentBuilder
         $reason = match (true) {
             !empty($query->groups) => 'a grouped aggregate has one value per group, and a group may have rows on several shards',
             !empty($query->havings) => 'having filters groups, and a group may have rows on several shards',
-            $query->distinct !== false => 'a distinct aggregate would count a value once for every shard that holds it',
+            $query->distinct !== false && !($method === 'count' && $this->countsTheShardKey($columns)) => 'a distinct aggregate would count a value once for every shard that holds it',
             !empty($query->unions) => 'a union is resolved by the connection it runs on',
             default => null,
         };
@@ -1852,6 +1859,35 @@ class ShardBuilder extends EloquentBuilder
             $method,
             $reason,
         ));
+    }
+
+    /**
+     * Whether a distinct count counts the shard key and nothing else.
+     *
+     * `distinct()->count('user_id')` names it in the count; `distinct('user_id')->count()` names it in the
+     * distinct, and Laravel counts those columns when the count itself is given none.
+     *
+     * @param mixed $columns What the count was given.
+     * @return bool
+     */
+    protected function countsTheShardKey(mixed $columns): bool
+    {
+        $model = $this->getModel();
+
+        if (!method_exists($model, 'getShardKey')) {
+            return false;
+        }
+
+        $counted = Arr::wrap($columns);
+        $distinct = $this->getQuery()->distinct;
+
+        if ($counted === ['*'] && is_array($distinct)) {
+            $counted = $distinct;
+        }
+
+        return count($counted) === 1
+            && is_string($counted[0])
+            && $this->isShardKeyColumn($counted[0], $model->getShardKey(), $model->getTable());
     }
 
     /**
