@@ -501,6 +501,11 @@ table keyed by the person, is the sum of what the shards answer:
 Spending::query()->where('day', '>=', $since)->distinct()->count('user_id');
 ```
 
+What is counted is what `distinct()` was given, when it was given columns:
+`distinct('letter_id')->count('user_id')` counts letters, and is refused. And
+the exception holds only while every key lies on one shard — during a
+rebalance, with `sharding.pin_by_key` off, it is refused like any other.
+
 `avg` is deliberately not the average of the shard averages — that is only the
 average when every shard holds the same number of rows. The sums and the counts
 are collected and divided once, and the divisor counts the column rather than
@@ -533,13 +538,24 @@ Spending::query()
 ```
 
 Every shard answers the query as written. The parts of a group are matched by
-everything selected that is not an aggregate, and the aggregates are combined
-the way each allows: `sum` and `count` add up, `min` is the smallest of the
-smallest, `max` the largest of the largest — with a `filter (where …)` or
-without. The order and the limit belong to the whole answer, so they are
-applied after the groups are whole: a shard's own top five is not the top
-five. Every shard is therefore read to its last group, which is the cost — it
-is a read for a number of groups a page can hold, not for a group per row.
+everything selected that is not an aggregate — a column under its own name or
+under an alias, bytes that are no text included — and the aggregates are
+combined the way each allows, with a `filter (where …)` or without:
+
+- `count` adds up;
+- `sum` adds up exactly: integers as integers, floats as floats, and a decimal,
+  which a driver hands over as a string because no float holds it, digit by
+  digit as written;
+- `min` and `max` are chosen across the parts **when they are numbers**. A
+  string is refused: a decimal and a date arrive as strings, a text column
+  holding «10» and «2» orders them as text, and a collation orders words as its
+  language does — none of which PHP can reproduce. Take the extreme of a
+  number instead, `min(extract(epoch from created_at))`.
+
+The order and the limit belong to the whole answer, so they are applied after
+the groups are whole: a shard's own top five is not the top five. Every shard
+is therefore read to its last group, which is the cost — it is a read for a
+number of groups a page can hold, not for a group per row.
 
 What cannot be put together is refused with `UnsupportedCrossShardQuery`
 rather than answered wrong:
@@ -548,6 +564,7 @@ rather than answered wrong:
 ->selectRaw('source, avg(credits) as mean')               // select the sum and the count, divide them
 ->selectRaw('source, count(distinct user_id) as people')  // counted once per shard that holds them
 ->selectRaw('source, coalesce(sum(credits), 0) as total') // the wrapper was applied to a part
+->selectRaw('source, min(created_at) as first')           // a string: the database's order is not PHP's
 ->groupBy('source')->selectRaw('sum(credits) as total')   // the group is not selected: nothing to match its parts by
 ->havingRaw('sum(credits) > 10')                          // filters a group by a part of it
 ->orderBy('day')                                          // not selected, so the whole groups cannot be ordered by it
@@ -558,6 +575,11 @@ one shard, so each shard answers whole groups: `groupBy('user_id')` on a table
 keyed by `user_id` is merged as any read is, its limit is pushed down to the
 shards, and any aggregate is allowed — an average, a distinct count, a
 `having`. When a breakdown is needed per key, group by the key.
+
+Not while a rebalance runs. With `sharding.pin_by_key` off, rows are being
+moved one at a time and a key can have some on the shard it is leaving and the
+rest on the one it is going to, so a group by the key has parts like any other
+and is put together, or refused, by the rules above.
 
 #### Raw aggregates
 
@@ -662,6 +684,14 @@ split, because the row it would collide with may live on a shard this row's
 statement never reaches, and the upsert would insert a duplicate. A query that
 names a shard is taken at its word too — rows of another one are refused, not
 sent elsewhere. Save the models one by one, which routes each of them.
+
+Two more refusals follow from what splitting rests on. **MySQL and MariaDB do
+not read `uniqueBy`**: `on duplicate key update` turns on any unique index of
+the table, the primary key first of all, so a row could collide with one of
+another key that shares its shard and overwrite it — an upsert is never split
+on those drivers, only run on the shard a query's key names. And **while a
+rebalance moves rows**, with `sharding.pin_by_key` off, the row a new one
+would collide with may still lie on the shard its key is leaving.
 
 ### Streaming and plucking
 

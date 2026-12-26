@@ -273,6 +273,48 @@ class ShardWriteTest extends TestCase
         $this->assertSame(2, (int) DB::connection($home(2))->table('tickets')->where('tenant_id', 2)->value('id'));
     }
 
+    /**
+     * MySQL and MariaDB choose the conflict themselves, so nothing there keeps a split statement safe.
+     *
+     * `on duplicate key update` turns on any unique index of the table and ignores `uniqueBy`: a row could collide
+     * by its primary key with a row of another tenant on the shard it is sent to, and overwrite it.
+     *
+     * @return void
+     */
+    public function testAnUpsertIsNotSpreadOnADriverThatChoosesTheConflictItself(): void
+    {
+        foreach (['mysql', 'mariadb'] as $driver) {
+            // never connected to: the refusal comes before any statement
+            config([
+                'database.connections.shard_1' => ['driver' => $driver, 'host' => '127.0.0.1', 'database' => 'none', 'username' => 'none', 'password' => '', 'prefix' => ''],
+                'database.connections.shard_2' => ['driver' => $driver, 'host' => '127.0.0.1', 'database' => 'none', 'username' => 'none', 'password' => '', 'prefix' => ''],
+            ]);
+            DB::purge('shard_1');
+            DB::purge('shard_2');
+
+            try {
+                Ticket::query()->upsert([['id' => 9, 'tenant_id' => 5, 'code' => 'a', 'value' => 9]], ['tenant_id', 'code'], ['value']);
+                $this->fail("an upsert was spread on {$driver}");
+            } catch (UnsupportedCrossShardQuery $refused) {
+                $this->assertStringContainsString("on {$driver}: the driver ignores uniqueBy", $refused->getMessage());
+            }
+        }
+    }
+
+    /**
+     * While a rebalance moves rows, the row a new one would collide with may still lie on the shard its key is leaving.
+     *
+     * @return void
+     */
+    public function testAnUpsertIsNotSpreadWhileARebalanceMovesRows(): void
+    {
+        config(['sharding.pin_by_key' => false]);
+
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        Ticket::query()->upsert([['id' => 9, 'tenant_id' => 5, 'code' => 'a', 'value' => 9]], ['tenant_id', 'code'], ['value']);
+    }
+
     public function testASpreadUpsertOfOneRowAndOfNothing(): void
     {
         Ticket::query()->upsert(['id' => 9, 'tenant_id' => 5, 'code' => 'a', 'value' => 9], ['tenant_id', 'code'], ['value']);

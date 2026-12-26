@@ -111,12 +111,137 @@ class ShardRegroupTest extends TestCase
     {
         $row = Spending::query()
             ->groupBy('source')
-            ->selectRaw('source, min(credits) as least, max(credits) as most, min(day) as first_day')
+            ->selectRaw('source, min(credits) as least, max(credits) as most')
             ->orderBy('source')
             ->first();
 
         $this->assertSame('chat', $row->source);
-        $this->assertSame([10, 30, '2026-01-01'], [(int) $row->least, (int) $row->most, $row->first_day]);
+        $this->assertSame([10, 30], [$row->least, $row->most]);
+    }
+
+    /**
+     * The smallest of two strings is the database's to say, not PHP's.
+     *
+     * A decimal and a date arrive as strings, a text column holding «10» and
+     * «2» orders them as text while PHP compares them as numbers, and a
+     * collation orders words as its language does. Refused whether or not two
+     * parts meet, so the same query does not pass on one day's rows and fail
+     * on the next.
+     *
+     * @return void
+     */
+    public function testAnExtremeOfStringsIsRefused(): void
+    {
+        $this->expectException(UnsupportedCrossShardQuery::class);
+        $this->expectExceptionMessageMatches('/min «first_day» came back as string/');
+
+        Spending::query()->groupBy('source')->selectRaw('source, min(day) as first_day')->get();
+    }
+
+    public function testAGroupSelectedUnderAnotherNameIsToldByIt(): void
+    {
+        $rows = Spending::query()
+            ->groupBy('source')
+            ->selectRaw('source as label, sum(credits) as total')
+            ->orderBy('label')
+            ->get();
+
+        $this->assertSame([['chat', 60], ['photo', 10]], $rows->map(fn (Spending $row): array => [$row->label, (int) $row->total])->all());
+
+        $qualified = Spending::query()
+            ->groupBy('spendings.source')
+            ->selectRaw('spendings.source as label, count(*) as entries')
+            ->orderBy('label')
+            ->pluck('entries', 'label')
+            ->all();
+
+        $this->assertSame(['chat' => 3, 'photo' => 3], $qualified);
+    }
+
+    /**
+     * Groups named by bytes that are no text keep apart.
+     *
+     * A UUID kept as sixteen bytes is no UTF-8, and JSON turned every such
+     * name into the same `false`: unrelated groups were added into one.
+     *
+     * @return void
+     */
+    public function testGroupsNamedByBytesKeepApart(): void
+    {
+        foreach (['shard_1', 'shard_2'] as $connection) {
+            DB::connection($connection)->table('spendings')->delete();
+        }
+
+        $id = 0;
+
+        foreach ([1, 2, 3, 4] as $user) {
+            foreach (["\xff\x01", "\xfe\x01"] as $source) {
+                DB::connection($this->shardOf($user))->table('spendings')->insert([
+                    'id' => ++$id, 'user_id' => $user, 'source' => $source, 'day' => '2026-01-01', 'credits' => $source === "\xff\x01" ? 1 : 100,
+                ]);
+            }
+        }
+
+        $rows = Spending::query()->groupBy('source')->selectRaw('source, sum(credits) as credits')->orderBy('credits')->get();
+
+        $this->assertSame([4, 400], $rows->pluck('credits')->map(fn ($value): int => (int) $value)->all());
+        $this->assertSame(["\xff\x01", "\xfe\x01"], $rows->pluck('source')->all());
+    }
+
+    /**
+     * A decimal is added as written, not through a float.
+     *
+     * @return void
+     */
+    public function testSumsAreAddedWithoutLosingWhatTheDatabaseKept(): void
+    {
+        $add = new \ReflectionMethod(Spending::query(), 'addExactly');
+        $builder = Spending::query();
+
+        $cases = [
+            ['9007199254740992.01', '0.01', '9007199254740992.02'],
+            ['0.1', '0.02', '0.12'],
+            ['99', '1', '100'],
+            ['-5.50', '2.25', '-3.25'],
+            ['2.25', '-5.50', '-3.25'],
+            ['1.5', '-1.5', '0.0'],
+            ['-0.5', '-0.5', '-1.0'],
+            ['0.00', '0', '0.00'],
+            ['1000', '-0.001', '999.999'],
+            [7, '0.5', '7.5'],
+            [PHP_INT_MAX, 1, '9223372036854775808'],
+            [PHP_INT_MIN, -1, '-9223372036854775809'],
+        ];
+
+        foreach ($cases as [$whole, $part, $sum]) {
+            $this->assertSame($sum, $add->invoke($builder, $whole, $part), "{$whole} + {$part}");
+        }
+
+        $this->assertSame(5, $add->invoke($builder, 2, 3));
+        $this->assertSame(2.75, $add->invoke($builder, 2.5, 0.25));
+    }
+
+    /**
+     * While a rebalance moves rows, a key can lie on two shards: a group by it has parts too.
+     *
+     * @return void
+     */
+    public function testARebalanceLeavesNoGroupWholeOnOneShard(): void
+    {
+        // one of the first person's rows, caught on the other shard half-way through a move
+        $away = $this->shardOf(1) === 'shard_1' ? 'shard_2' : 'shard_1';
+        DB::connection($away)->table('spendings')->insert(['id' => 50, 'user_id' => 1, 'source' => 'chat', 'day' => '2026-01-04', 'credits' => 100]);
+
+        config(['sharding.pin_by_key' => false]);
+
+        $rows = Spending::query()->groupBy('user_id')->selectRaw('user_id, sum(credits) as credits')->orderBy('user_id')->get();
+
+        $this->assertSame([1, 2, 3, 4], $rows->pluck('user_id')->map(fn ($value): int => (int) $value)->all(), 'one row a person, not one a shard');
+        $this->assertSame(111, (int) $rows[0]->credits);
+
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        Spending::query()->groupBy('user_id')->selectRaw('user_id, avg(credits) as mean')->get();
     }
 
     public function testTheOrderAndTheLimitAreTheWholeAnswersOwn(): void

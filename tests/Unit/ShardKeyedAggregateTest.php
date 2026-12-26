@@ -125,6 +125,36 @@ class ShardKeyedAggregateTest extends TestCase
         $this->assertSame(3, KeyedLetter::query()->where('letter_id', '!=', 200)->where('id', '!=', 5)->distinct()->count('user_id'));
     }
 
+    /**
+     * The columns given to distinct() are what is counted, whatever count() was given.
+     *
+     * `distinct('letter_id')->count('user_id')` compiles to `count(distinct letter_id)`, and letter 100 is on both
+     * shards: naming the key in the count does not make it the key that is counted.
+     *
+     * @return void
+     */
+    public function testTheDistinctsOwnColumnsDecideWhatIsCounted(): void
+    {
+        $this->expectException(UnsupportedCrossShardQuery::class);
+        $this->expectExceptionMessageMatches('/once for every shard that holds it/');
+
+        KeyedLetter::query()->distinct('letter_id')->count('user_id');
+    }
+
+    /**
+     * While a rebalance moves rows, a key can be on two shards and would be counted on both.
+     *
+     * @return void
+     */
+    public function testARebalanceLeavesTheDistinctCountOfTheKeyRefused(): void
+    {
+        config(['sharding.pin_by_key' => false]);
+
+        $this->expectException(UnsupportedCrossShardQuery::class);
+
+        KeyedLetter::query()->distinct()->count('user_id');
+    }
+
     public function testADistinctCountOfTheKeyBesideAnotherColumnIsRefused(): void
     {
         $this->expectException(UnsupportedCrossShardQuery::class);
