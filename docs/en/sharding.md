@@ -497,8 +497,8 @@ average when every shard holds the same number of rows. The sums and the counts
 are collected and divided once, and the divisor counts the column rather than
 the rows, because SQL `AVG` ignores nulls.
 
-Three shapes cannot be combined and throw `UnsupportedCrossShardQuery` instead
-of returning a plausible wrong number:
+Three shapes of these named aggregates cannot be combined and throw
+`UnsupportedCrossShardQuery` instead of returning a plausible wrong number:
 
 ```php
 Organization::groupBy('status')->count();      // a group may span shards
@@ -508,6 +508,47 @@ Organization::groupBy('x')->having(...)->sum('y');
 
 Pin such a query with `onShardConnection()`, or give it its shard key, and it
 runs as ordinary Eloquent on the one shard that owns the answer.
+
+#### Grouped reads
+
+A grouped `get()` answers one row a group, and across shards a group has a
+part on every shard that holds a row of it. The parts are put back together:
+
+```php
+Spending::query()
+    ->groupBy('source')
+    ->selectRaw('source, sum(credits) as credits, count(*) as entries')
+    ->orderByDesc('credits')
+    ->limit(5)
+    ->get();
+```
+
+Every shard answers the query as written. The parts of a group are matched by
+everything selected that is not an aggregate, and the aggregates are combined
+the way each allows: `sum` and `count` add up, `min` is the smallest of the
+smallest, `max` the largest of the largest — with a `filter (where …)` or
+without. The order and the limit belong to the whole answer, so they are
+applied after the groups are whole: a shard's own top five is not the top
+five. Every shard is therefore read to its last group, which is the cost — it
+is a read for a number of groups a page can hold, not for a group per row.
+
+What cannot be put together is refused with `UnsupportedCrossShardQuery`
+rather than answered wrong:
+
+```php
+->selectRaw('source, avg(credits) as mean')               // select the sum and the count, divide them
+->selectRaw('source, count(distinct user_id) as people')  // counted once per shard that holds them
+->selectRaw('source, coalesce(sum(credits), 0) as total') // the wrapper was applied to a part
+->groupBy('source')->selectRaw('sum(credits) as total')   // the group is not selected: nothing to match its parts by
+->havingRaw('sum(credits) > 10')                          // filters a group by a part of it
+->orderBy('day')                                          // not selected, so the whole groups cannot be ordered by it
+```
+
+**A group by the shard key needs none of this.** Every row of one key lies on
+one shard, so each shard answers whole groups: `groupBy('user_id')` on a table
+keyed by `user_id` is merged as any read is, its limit is pushed down to the
+shards, and any aggregate is allowed — an average, a distinct count, a
+`having`. When a breakdown is needed per key, group by the key.
 
 #### Raw aggregates
 

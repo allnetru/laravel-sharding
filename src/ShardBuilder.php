@@ -15,6 +15,7 @@ use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Pagination\Paginator;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
@@ -631,6 +632,10 @@ class ShardBuilder extends EloquentBuilder
         $this->refuseUnmergeableOrder('get');
         $this->refuseUnpinnedRawAggregate('get');
 
+        if ($this->groupsSpanShards()) {
+            return $this->getRegrouped($columns);
+        }
+
         $limit = $this->getQuery()->limit;
         $offset = $this->getQuery()->offset;
 
@@ -1030,6 +1035,321 @@ class ShardBuilder extends EloquentBuilder
         }
 
         $builder->limit($bound);
+    }
+
+    /**
+     * Whether a grouped read has groups that may hold rows on several shards.
+     *
+     * A group by the shard key does not: every row of one key lies on one
+     * shard, so each shard answers whole groups and merging them is the
+     * answer. Any other group — by a status, by a day — has a part on every
+     * shard that holds a row of it, and the parts have to be put together.
+     *
+     * A union is left to the merge as it always was: which arm a row came
+     * from is not something a group's parts can be matched by.
+     *
+     * @return bool
+     */
+    protected function groupsSpanShards(): bool
+    {
+        $query = $this->getQuery();
+
+        if (empty($query->groups) || !empty($query->unions) || $this->readsOneShard()) {
+            return false;
+        }
+
+        $model = $this->getModel();
+
+        if (!method_exists($model, 'getShardKey')) {
+            return true;
+        }
+
+        foreach ($query->groups as $group) {
+            if (is_string($group) && $this->isShardKeyColumn($group, $model->getShardKey(), $model->getTable())) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * A grouped read whose groups span shards, with each group put back together.
+     *
+     * Every shard answers the query as written and returns its part of each
+     * group. The parts are matched by everything selected that is not an
+     * aggregate — that is what tells one group from another — and the
+     * aggregates are combined the way each allows: sums and counts add up,
+     * the smallest of the smallest is the smallest. The order and the limit
+     * are the whole answer's, so they are applied here, after the groups are
+     * whole: a shard's own top five is not the top five.
+     *
+     * What cannot be combined is refused rather than answered wrong — it
+     * used to come back as one row per shard for the same group, which reads
+     * as a result.
+     *
+     * @param array<int, mixed>|string $columns
+     * @return \Illuminate\Database\Eloquent\Collection<int, \Illuminate\Database\Eloquent\Model>
+     *
+     * @throws UnsupportedCrossShardQuery
+     */
+    protected function getRegrouped($columns)
+    {
+        $query = $this->getQuery();
+
+        if (!empty($query->havings)) {
+            $this->refuseRegrouping('having filters a group by its aggregate, and a shard holds only a part of the group');
+        }
+
+        [$identity, $aggregates] = $this->regroupPlan($query->columns ?? Arr::wrap($columns));
+        $this->refuseUntoldGroups($identity);
+
+        foreach ($query->orders ?? [] as $order) {
+            $name = $this->bareColumn((string) $order['column']);
+
+            if (!in_array($name, $identity, true) && !isset($aggregates[$name])) {
+                $this->refuseRegrouping(sprintf('it is ordered by %s, which is not selected, so the groups put together cannot be ordered by it', $name));
+            }
+        }
+
+        $batches = $this->runOnConnections(function (string $name) use ($columns): array {
+            $builder = $this->replicateForConnection($name)->reorder();
+            $builder->getQuery()->limit = null;
+            $builder->getQuery()->offset = null;
+
+            return $builder->get($columns)->all();
+        });
+
+        $groups = [];
+
+        foreach ($batches as $rows) {
+            foreach ($rows as $row) {
+                $attributes = $row->getAttributes();
+                $key = json_encode(array_map(
+                    static fn (string $name): ?string => isset($attributes[$name]) ? (string) $attributes[$name] : null,
+                    $identity,
+                ));
+
+                if (!isset($groups[$key])) {
+                    $groups[$key] = $row;
+
+                    continue;
+                }
+
+                $whole = $groups[$key]->getAttributes();
+
+                foreach ($aggregates as $name => $function) {
+                    $whole[$name] = $this->combineParts($function, $whole[$name] ?? null, $attributes[$name] ?? null);
+                }
+
+                $groups[$key]->setRawAttributes($whole, true);
+            }
+        }
+
+        $rows = array_values($groups);
+
+        if (!empty($query->orders)) {
+            usort($rows, fn ($a, $b): int => $this->compareModels($a, $b));
+        }
+
+        if ($query->offset !== null || $query->limit !== null) {
+            $rows = array_slice($rows, max(0, (int) $query->offset), $query->limit);
+        }
+
+        return $this->getModel()->newCollection($rows);
+    }
+
+    /**
+     * What a grouped select tells a group by, and how each of its aggregates combines.
+     *
+     * @param array<int, mixed> $columns The select list.
+     * @return array{0: list<string>, 1: array<string, 'sum'|'count'|'min'|'max'>} The names of the items that are
+     *     not aggregates, and each aggregate's function by its alias.
+     *
+     * @throws UnsupportedCrossShardQuery
+     */
+    protected function regroupPlan(array $columns): array
+    {
+        $identity = [];
+        $aggregates = [];
+
+        foreach ($columns as $column) {
+            $sql = $column instanceof Expression
+                ? (string) $column->getValue($this->getQuery()->getGrammar())
+                : (string) $column;
+
+            foreach ($this->selectedItems($sql) as $item) {
+                $item = trim($item);
+
+                if ($item === '') {
+                    continue;
+                }
+
+                if ($this->collapsesToOneRow($item)) {
+                    $aggregate = $this->combinableAggregate($item);
+
+                    if ($aggregate === null) {
+                        $this->refuseRegrouping(sprintf(
+                            '«%s» is not one of sum(…), count(…), min(…) or max(…) with an alias — an average, a distinct or a wrapped aggregate of a part is not a part of the whole. Select the sums and the counts and work it out from them',
+                            $item,
+                        ));
+                    }
+
+                    $aggregates[$aggregate[0]] = $aggregate[1];
+
+                    continue;
+                }
+
+                $name = $this->selectedName($item);
+
+                if ($name === null) {
+                    $this->refuseRegrouping(sprintf('«%s» has no name to match the parts of a group by: select a column, or give the expression an alias', $item));
+                }
+
+                $identity[] = $name;
+            }
+        }
+
+        return [$identity, $aggregates];
+    }
+
+    /**
+     * Refuse a grouped read that does not select what it groups by.
+     *
+     * The parts of a group are matched by what was selected. A group the
+     * select list does not show cannot be told from its neighbour, and their
+     * parts would be added into one.
+     *
+     * @param list<string> $identity The names of the selected items that are not aggregates.
+     * @return void
+     *
+     * @throws UnsupportedCrossShardQuery
+     */
+    protected function refuseUntoldGroups(array $identity): void
+    {
+        $query = $this->getQuery();
+        $selected = [];
+
+        foreach ($query->columns ?? [] as $column) {
+            $sql = $column instanceof Expression ? (string) $column->getValue($query->getGrammar()) : (string) $column;
+
+            foreach ($this->selectedItems($sql) as $item) {
+                // the expression as written, without its alias: what a raw group is matched against
+                $selected[] = strtolower(trim((string) preg_replace('/\s+as\s+\S+\s*$/i', '', trim($item))));
+            }
+        }
+
+        foreach ($query->groups as $group) {
+            $told = is_string($group)
+                ? in_array($this->bareColumn($group), $identity, true)
+                : in_array(strtolower(trim((string) $group->getValue($query->getGrammar()))), $selected, true);
+
+            if (!$told) {
+                $this->refuseRegrouping(sprintf(
+                    'it groups by %s without selecting it, so the parts of one group cannot be told from those of the next',
+                    is_string($group) ? $group : (string) $group->getValue($query->getGrammar()),
+                ));
+            }
+        }
+    }
+
+    /**
+     * The alias and the function of an aggregate whose parts combine.
+     *
+     * Sums and counts add up; the smallest of the smallest is the smallest.
+     * Nothing else does: an average of averages is an average only when the
+     * parts are equal, a distinct count counts a value once per shard that
+     * holds it, and a call wrapped around an aggregate was applied to a part.
+     *
+     * @param string $item One item of the select list.
+     * @return array{0: string, 1: 'sum'|'count'|'min'|'max'}|null Null when it does not combine.
+     */
+    protected function combinableAggregate(string $item): ?array
+    {
+        $call = $this->callOf($item);
+
+        if ($call === null) {
+            return null;
+        }
+
+        [$function, $arguments, $rest] = $call;
+
+        if (!in_array($function, ['sum', 'count', 'min', 'max'], true) || count($arguments) !== 1
+            || preg_match('/^\s*distinct\b/i', $arguments[0]) === 1) {
+            return null;
+        }
+
+        // an optional `filter (where …)`, which narrows what each shard adds up and so combines alike, then the alias
+        if (preg_match('/^\s*(?:filter\s*\(.*\))?\s*as\s+["`\[]?([a-z_][a-z0-9_]*)["`\]]?\s*$/is', $rest, $match) !== 1) {
+            return null;
+        }
+
+        /** @var 'sum'|'count'|'min'|'max' $function */
+        return [$match[1], $function];
+    }
+
+    /**
+     * The name a selected item that is not an aggregate is read by: its alias, or the column itself.
+     *
+     * @param string $item One item of the select list.
+     * @return string|null Null for what has no single name — `*`, an expression without an alias.
+     */
+    protected function selectedName(string $item): ?string
+    {
+        if (preg_match('/\s+as\s+["`\[]?([a-z_][a-z0-9_]*)["`\]]?\s*$/i', $item, $match) === 1) {
+            return $match[1];
+        }
+
+        if (preg_match('/^(?:["`\[]?[a-z_][a-z0-9_]*["`\]]?\.)?["`\[]?([a-z_][a-z0-9_]*)["`\]]?$/i', $item, $match) === 1) {
+            return $match[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * Two shards' parts of one aggregate, as one.
+     *
+     * A null is a shard that had nothing to add: SQL's own aggregates skip
+     * nulls the same way, and a count is never null.
+     *
+     * @param 'sum'|'count'|'min'|'max' $function
+     * @param mixed $whole What is gathered so far.
+     * @param mixed $part The next shard's.
+     * @return mixed
+     */
+    protected function combineParts(string $function, mixed $whole, mixed $part): mixed
+    {
+        if ($function === 'count') {
+            return (int) $whole + (int) $part;
+        }
+
+        if ($whole === null || $part === null) {
+            return $whole ?? $part;
+        }
+
+        return match ($function) {
+            'sum' => $whole + $part,
+            'min' => $part < $whole ? $part : $whole,
+            'max' => $part > $whole ? $part : $whole,
+        };
+    }
+
+    /**
+     * Refuse a grouped read whose groups cannot be put back together.
+     *
+     * @param string $reason
+     * @return never
+     *
+     * @throws UnsupportedCrossShardQuery
+     */
+    protected function refuseRegrouping(string $reason): never
+    {
+        throw new UnsupportedCrossShardQuery(sprintf(
+            '%s: a grouped read cannot be put together across shards: %s. Group by the shard key as well, give the query its shard key, or pin it with onShardConnection().',
+            $this->getModel()::class,
+            $reason,
+        ));
     }
 
     /**
@@ -1448,6 +1768,11 @@ class ShardBuilder extends EloquentBuilder
 
         $this->refuseUnmergeableOrder('cursor');
         $this->refuseUnpinnedRawAggregate('cursor');
+
+        // groups put back together are read whole: there is nothing to stream until every shard has answered
+        if ($this->groupsSpanShards()) {
+            return new LazyCollection(fn (): Generator => yield from $this->getRegrouped(['*']));
+        }
 
         return new LazyCollection(function (): Generator {
             $iterators = [];
