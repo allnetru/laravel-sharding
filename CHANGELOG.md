@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.6.14 - 2026-12-26
+
+### Added
+
+- **An upsert goes to each row's shard when its conflict names the shard key.** `Ticket::query()->upsert($rowsOfManyTenants, ['tenant_id', 'number'], ['status'])` was refused: a conflict is found only on the connection the statement runs on, so a statement split by shard could miss the row it should have collided with. When `uniqueBy` carries the shard key that cannot happen — two rows that collide hold the same key and so belong to the same shard. Each row is now sent to the shard its key names and the statement is repeated per shard on that shard's rows alone. A conflict that does not name the key, a row without it, and a keyed query handed rows of another shard are refused as before. An upsert of nothing answers `0`.
+- **The groups of a grouped read are put together across shards.** `Spending::query()->groupBy('source')->selectRaw('source, sum(credits) as credits')->get()` names no shard, so every shard answered with its own part of each group and the parts came back side by side — two rows for one group, each a plausible total. The parts are now matched by everything selected that is not an aggregate and combined the way each aggregate allows: `sum` and `count` add up, `min` and `max` are chosen across the parts, with a `filter (where …)` or without. The order and the limit are applied once the groups are whole. `cursor()` over such groups reads them whole. A group by the shard key is left to the merge, as every such group lies on one shard.
+- **A distinct count of the shard key adds up.** `Spending::query()->distinct()->count('user_id')` on a table keyed by `user_id` was refused like every distinct aggregate. Every row of one key lies on one shard, so no shard counts a key another one counted; the shards' answers are now summed. A distinct count of any other column stays refused.
+
+### Changed
+
+- **A grouped read that cannot be put together is refused.** Across shards, a grouped `get()` with an average, a distinct or wrapped aggregate, a `having`, a group that is not selected, or an order by something not selected now throws `UnsupportedCrossShardQuery`. It used to return one row per shard for the same group. A query that reads one shard — keyed or pinned — and a group by the shard key are untouched.
+
+### Fixed
+
+- **A shard key of zero is kept as given.** A model saved with a shard key of `0` was written under a generated key instead: the placement tested the key for truthiness and took zero for a missing one, so a read by the key the row was given found nothing. Only `null` and an empty string count as missing now, as `Shardable::transaction()` already had it. `db_range` still cannot take a key below one — its ranges are counted from one and stored unsigned — and the documentation says so.
+
 ## v0.6.13 - 2026-12-22
 
 ### Fixed
