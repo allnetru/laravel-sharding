@@ -1060,7 +1060,12 @@ class ShardBuilder extends EloquentBuilder
 
         $model = $this->getModel();
 
-        if (!method_exists($model, 'getShardKey')) {
+        /*
+        | While a rebalance moves rows one at a time, a key can have rows on
+        | the shard it is leaving and on the one it is going to, so even a
+        | group by the shard key has parts to put together.
+        */
+        if (!method_exists($model, 'getShardKey') || $this->rowsAreBeingMoved()) {
             return true;
         }
 
@@ -1101,8 +1106,8 @@ class ShardBuilder extends EloquentBuilder
             $this->refuseRegrouping('having filters a group by its aggregate, and a shard holds only a part of the group');
         }
 
-        [$identity, $aggregates] = $this->regroupPlan($query->columns ?? Arr::wrap($columns));
-        $this->refuseUntoldGroups($identity);
+        [$identity, $aggregates, $selected] = $this->regroupPlan($query->columns ?? Arr::wrap($columns));
+        $this->refuseUntoldGroups($identity, $selected);
 
         foreach ($query->orders ?? [] as $order) {
             $name = $this->bareColumn((string) $order['column']);
@@ -1125,7 +1130,16 @@ class ShardBuilder extends EloquentBuilder
         foreach ($batches as $rows) {
             foreach ($rows as $row) {
                 $attributes = $row->getAttributes();
-                $key = json_encode(array_map(
+
+                // every part is checked, not only one that meets another: whether a read is refused must not
+                // depend on how its rows happen to lie
+                foreach ($aggregates as $name => $function) {
+                    $this->refuseAnUncombinablePart($function, $name, $attributes[$name] ?? null);
+                }
+
+                // serialised rather than JSON: a binary value — a UUID kept as bytes — is no UTF-8, and every
+                // such identity would encode to the same `false`
+                $key = serialize(array_map(
                     static fn (string $name): ?string => isset($attributes[$name]) ? (string) $attributes[$name] : null,
                     $identity,
                 ));
@@ -1163,8 +1177,9 @@ class ShardBuilder extends EloquentBuilder
      * What a grouped select tells a group by, and how each of its aggregates combines.
      *
      * @param array<int, mixed> $columns The select list.
-     * @return array{0: list<string>, 1: array<string, 'sum'|'count'|'min'|'max'>} The names of the items that are
-     *     not aggregates, and each aggregate's function by its alias.
+     * @return array{0: list<string>, 1: array<string, 'sum'|'count'|'min'|'max'>, 2: list<string>} The names of the
+     *     items that are not aggregates, each aggregate's function by its alias, and those items' expressions as
+     *     written, lowercased and without their aliases.
      *
      * @throws UnsupportedCrossShardQuery
      */
@@ -1172,6 +1187,7 @@ class ShardBuilder extends EloquentBuilder
     {
         $identity = [];
         $aggregates = [];
+        $selected = [];
 
         foreach ($columns as $column) {
             $sql = $column instanceof Expression
@@ -1207,10 +1223,22 @@ class ShardBuilder extends EloquentBuilder
                 }
 
                 $identity[] = $name;
+                $selected[] = $this->withoutAlias($item);
             }
         }
 
-        return [$identity, $aggregates];
+        return [$identity, $aggregates, $selected];
+    }
+
+    /**
+     * A selected item as written, lowercased and without its alias.
+     *
+     * @param string $item One item of the select list.
+     * @return string
+     */
+    protected function withoutAlias(string $item): string
+    {
+        return strtolower(trim((string) preg_replace('/\s+as\s+\S+\s*$/i', '', trim($item))));
     }
 
     /**
@@ -1218,36 +1246,33 @@ class ShardBuilder extends EloquentBuilder
      *
      * The parts of a group are matched by what was selected. A group the
      * select list does not show cannot be told from its neighbour, and their
-     * parts would be added into one.
+     * parts would be added into one. A group is shown under its own name or
+     * under another: `groupBy('source')` beside `source as label` is told by
+     * the label, and a raw group by the expression it repeats.
      *
      * @param list<string> $identity The names of the selected items that are not aggregates.
+     * @param list<string> $selected Those items' expressions, lowercased and without their aliases.
      * @return void
      *
      * @throws UnsupportedCrossShardQuery
      */
-    protected function refuseUntoldGroups(array $identity): void
+    protected function refuseUntoldGroups(array $identity, array $selected): void
     {
         $query = $this->getQuery();
-        $selected = [];
-
-        foreach ($query->columns ?? [] as $column) {
-            $sql = $column instanceof Expression ? (string) $column->getValue($query->getGrammar()) : (string) $column;
-
-            foreach ($this->selectedItems($sql) as $item) {
-                // the expression as written, without its alias: what a raw group is matched against
-                $selected[] = strtolower(trim((string) preg_replace('/\s+as\s+\S+\s*$/i', '', trim($item))));
-            }
-        }
+        // a selected column without its table or its quotes: what a group by a column is matched against
+        $columns = array_map(fn (string $item): string => $this->selectedName($item) ?? $item, $selected);
 
         foreach ($query->groups as $group) {
-            $told = is_string($group)
-                ? in_array($this->bareColumn($group), $identity, true)
-                : in_array(strtolower(trim((string) $group->getValue($query->getGrammar()))), $selected, true);
+            $text = is_string($group) ? $group : (string) $group->getValue($query->getGrammar());
+
+            $told = in_array(strtolower(trim($text)), $selected, true)
+                || (is_string($group) && (in_array($this->bareColumn($group), $identity, true)
+                    || in_array(strtolower($this->bareColumn($group)), $columns, true)));
 
             if (!$told) {
                 $this->refuseRegrouping(sprintf(
                     'it groups by %s without selecting it, so the parts of one group cannot be told from those of the next',
-                    is_string($group) ? $group : (string) $group->getValue($query->getGrammar()),
+                    $text,
                 ));
             }
         }
@@ -1308,10 +1333,52 @@ class ShardBuilder extends EloquentBuilder
     }
 
     /**
+     * Refuse a part that cannot be combined the way the database would have.
+     *
+     * A sum has to be a number or a decimal written out, which is how a
+     * driver hands over NUMERIC: anything else cannot be added exactly. The
+     * smallest and the largest have to be numbers. A string is ordered by
+     * the database in a way PHP cannot reproduce — a decimal and a date
+     * arrive as strings, a text column holding «10» and «2» orders them as
+     * text, and a collation orders words as its language does — so choosing
+     * between two of them here would be a guess.
+     *
+     * @param 'sum'|'count'|'min'|'max' $function
+     * @param string $name The aggregate's alias.
+     * @param mixed $part One shard's part.
+     * @return void
+     *
+     * @throws UnsupportedCrossShardQuery
+     */
+    protected function refuseAnUncombinablePart(string $function, string $name, mixed $part): void
+    {
+        if ($part === null || $function === 'count' || is_int($part) || is_float($part)) {
+            return;
+        }
+
+        if ($function === 'sum') {
+            if (is_string($part) && preg_match('/^-?\d+(\.\d+)?$/', $part) === 1) {
+                return;
+            }
+
+            $this->refuseRegrouping(sprintf('the sum «%s» came back as %s, which cannot be added up exactly', $name, get_debug_type($part)));
+        }
+
+        $this->refuseRegrouping(sprintf(
+            '%s «%s» came back as %s, not as a number: the database orders a decimal, a date or a text its own way, which cannot be reproduced here. Take the %s of a number — an epoch, a value cast to a float',
+            $function,
+            $name,
+            get_debug_type($part),
+            $function,
+        ));
+    }
+
+    /**
      * Two shards' parts of one aggregate, as one.
      *
      * A null is a shard that had nothing to add: SQL's own aggregates skip
-     * nulls the same way, and a count is never null.
+     * nulls the same way, and a count is never null. The parts were checked
+     * by `refuseAnUncombinablePart()` before they got here.
      *
      * @param 'sum'|'count'|'min'|'max' $function
      * @param mixed $whole What is gathered so far.
@@ -1329,10 +1396,142 @@ class ShardBuilder extends EloquentBuilder
         }
 
         return match ($function) {
-            'sum' => $whole + $part,
+            'sum' => $this->addExactly($whole, $part),
             'min' => $part < $whole ? $part : $whole,
             'max' => $part > $whole ? $part : $whole,
         };
+    }
+
+    /**
+     * Two parts of a sum, added without losing what the database kept.
+     *
+     * Integers add as integers and floats as floats, which is what their
+     * columns are. A decimal arrives as a string because no float holds it,
+     * so it is added as written, digit by digit: `+` would turn
+     * `9007199254740992.01` into a float and drop the hundredth.
+     *
+     * @param int|float|string $whole
+     * @param int|float|string $part
+     * @return int|float|string
+     */
+    protected function addExactly(int|float|string $whole, int|float|string $part): int|float|string
+    {
+        if (is_float($whole) || is_float($part)) {
+            return (float) $whole + (float) $part;
+        }
+
+        if (is_int($whole) && is_int($part)) {
+            // past the largest integer PHP adds into a float: that sum is written out instead
+            $overflows = ($part > 0 && $whole > PHP_INT_MAX - $part) || ($part < 0 && $whole < PHP_INT_MIN - $part);
+
+            return $overflows ? $this->addDecimals((string) $whole, (string) $part) : $whole + $part;
+        }
+
+        return $this->addDecimals((string) $whole, (string) $part);
+    }
+
+    /**
+     * The sum of two decimals written out, exact and at the finer of their two scales.
+     *
+     * @param string $a Digits, with an optional sign and fraction.
+     * @param string $b The same.
+     * @return string
+     */
+    protected function addDecimals(string $a, string $b): string
+    {
+        $parse = static function (string $value): array {
+            $negative = str_starts_with($value, '-');
+            [$whole, $fraction] = array_pad(explode('.', ltrim($value, '-'), 2), 2, '');
+
+            return [$negative, $whole, $fraction];
+        };
+
+        [$negativeA, $wholeA, $fractionA] = $parse($a);
+        [$negativeB, $wholeB, $fractionB] = $parse($b);
+
+        // both as whole numbers of the finer unit
+        $scale = max(strlen($fractionA), strlen($fractionB));
+        $digitsA = ltrim($wholeA . str_pad($fractionA, $scale, '0'), '0');
+        $digitsB = ltrim($wholeB . str_pad($fractionB, $scale, '0'), '0');
+
+        $larger = strlen($digitsA) <=> strlen($digitsB) ?: strcmp($digitsA, $digitsB);
+
+        if ($negativeA === $negativeB) {
+            $digits = $this->addDigits($digitsA, $digitsB);
+            $negative = $negativeA;
+        } elseif ($larger === 0) {
+            $digits = '';
+            $negative = false;
+        } else {
+            $digits = $larger > 0 ? $this->subtractDigits($digitsA, $digitsB) : $this->subtractDigits($digitsB, $digitsA);
+            $negative = $larger > 0 ? $negativeA : $negativeB;
+        }
+
+        $digits = str_pad(ltrim($digits, '0'), $scale + 1, '0', STR_PAD_LEFT);
+        $sum = $scale === 0 ? $digits : substr($digits, 0, -$scale) . '.' . substr($digits, -$scale);
+
+        return ($negative && trim($digits, '0') !== '' ? '-' : '') . $sum;
+    }
+
+    /**
+     * Two numbers written as digits, added.
+     *
+     * @param string $a
+     * @param string $b
+     * @return string
+     */
+    protected function addDigits(string $a, string $b): string
+    {
+        $length = max(strlen($a), strlen($b));
+        $a = str_pad($a, $length, '0', STR_PAD_LEFT);
+        $b = str_pad($b, $length, '0', STR_PAD_LEFT);
+        $carry = 0;
+        $sum = '';
+
+        for ($position = $length - 1; $position >= 0; $position--) {
+            $digit = (int) $a[$position] + (int) $b[$position] + $carry;
+            $carry = intdiv($digit, 10);
+            $sum = ($digit % 10) . $sum;
+        }
+
+        return ($carry > 0 ? (string) $carry : '') . $sum;
+    }
+
+    /**
+     * The smaller of two numbers written as digits, taken from the larger.
+     *
+     * @param string $larger
+     * @param string $smaller
+     * @return string
+     */
+    protected function subtractDigits(string $larger, string $smaller): string
+    {
+        $smaller = str_pad($smaller, strlen($larger), '0', STR_PAD_LEFT);
+        $borrow = 0;
+        $difference = '';
+
+        for ($position = strlen($larger) - 1; $position >= 0; $position--) {
+            $digit = (int) $larger[$position] - (int) $smaller[$position] - $borrow;
+            $borrow = $digit < 0 ? 1 : 0;
+            $difference = ($digit + 10 * $borrow) . $difference;
+        }
+
+        return $difference;
+    }
+
+    /**
+     * Whether a rebalance may be moving rows right now.
+     *
+     * `sharding.pin_by_key` is switched off for that window. Rows are moved
+     * one at a time, so a key can have some of its rows on the shard it is
+     * leaving and the rest on the one it is going to: nothing that rests on
+     * «every row of one key lies on one shard» holds until it is over.
+     *
+     * @return bool
+     */
+    protected function rowsAreBeingMoved(): bool
+    {
+        return !(bool) config('sharding.pin_by_key', true);
     }
 
     /**
@@ -2189,7 +2388,8 @@ class ShardBuilder extends EloquentBuilder
      * Whether a distinct count counts the shard key and nothing else.
      *
      * `distinct()->count('user_id')` names it in the count; `distinct('user_id')->count()` names it in the
-     * distinct, and Laravel counts those columns when the count itself is given none.
+     * distinct, and Laravel counts the distinct's own columns whenever it has any, whatever the count was given.
+     * Never while a rebalance runs.
      *
      * @param mixed $columns What the count was given.
      * @return bool
@@ -2202,12 +2402,14 @@ class ShardBuilder extends EloquentBuilder
             return false;
         }
 
-        $counted = Arr::wrap($columns);
-        $distinct = $this->getQuery()->distinct;
-
-        if ($counted === ['*'] && is_array($distinct)) {
-            $counted = $distinct;
+        // a key partly moved is counted by the shard it is leaving and by the one it is going to
+        if ($this->rowsAreBeingMoved()) {
+            return false;
         }
+
+        // columns given to distinct() are what gets counted, whatever count() was given
+        $distinct = $this->getQuery()->distinct;
+        $counted = is_array($distinct) ? $distinct : Arr::wrap($columns);
 
         return count($counted) === 1
             && is_string($counted[0])
@@ -2363,7 +2565,9 @@ class ShardBuilder extends EloquentBuilder
      *
      * A conflict that does not name the key cannot be split: the row it
      * would collide with may sit on a shard this row's statement never
-     * reaches, and the upsert would insert a duplicate.
+     * reaches, and the upsert would insert a duplicate. Nor is one split on
+     * MySQL or MariaDB, which choose the conflict themselves, or while a
+     * rebalance is moving rows.
      */
     public function upsert(array $values, $uniqueBy, $update = null)
     {
@@ -2382,10 +2586,20 @@ class ShardBuilder extends EloquentBuilder
             return (clone $this)->onShardConnection($shard)->upsert($values, $uniqueBy, $update);
         }
 
-        // a query that names a shard is taken at its word: rows of another one are refused, not sent elsewhere
-        $placed = $shard === null ? $this->rowsByShard($values, (array) $uniqueBy) : null;
+        /*
+        | While a rebalance moves rows, the row a new one would collide with
+        | may still lie on the shard its key is leaving: no statement is
+        | split then, as no keyed one is pinned. And a query that names a
+        | shard is taken at its word: rows of another one are refused, not
+        | sent elsewhere.
+        */
+        $placed = $shard === null && !$this->rowsAreBeingMoved()
+            ? $this->rowsByShard($values, (array) $uniqueBy)
+            : null;
 
         if ($placed !== null) {
+            $this->refuseAConflictTheDriverChooses(array_keys($placed));
+
             $tasks = [];
 
             foreach ($placed as $name => $rows) {
@@ -2402,6 +2616,42 @@ class ShardBuilder extends EloquentBuilder
             . 'pin the call with onShardConnection().',
             $this->getModel()::class,
         ));
+    }
+
+    /**
+     * Refuse to split an upsert on a driver that does not turn on the conflict it was given.
+     *
+     * Splitting rests on `uniqueBy`: the conflict names the shard key, so a
+     * row can only collide with one of its own key. MySQL and MariaDB do not
+     * read that argument — `on duplicate key update` turns on *any* unique
+     * index of the table. A row could then collide by a column that knows
+     * nothing of the key, the primary one first of all, with a row of
+     * another key that happens to share the shard, and overwrite it; or miss
+     * the row it should have met on another shard.
+     *
+     * @param list<string> $connections The shards the rows would go to.
+     * @return void
+     *
+     * @throws UnsupportedCrossShardQuery
+     */
+    protected function refuseAConflictTheDriverChooses(array $connections): void
+    {
+        foreach ($connections as $name) {
+            $driver = DB::connection($name)->getDriverName();
+
+            if (!in_array($driver, ['mysql', 'mariadb'], true)) {
+                continue;
+            }
+
+            throw new UnsupportedCrossShardQuery(sprintf(
+                '%s::upsert() cannot be spread across shards on %s: the driver ignores uniqueBy and turns on any '
+                . 'unique index of the table, so the conflict naming the shard key does not keep a row from '
+                . 'colliding with one of another key. Give the query its shard key, save the models one by one, or '
+                . 'pin the call with onShardConnection().',
+                $this->getModel()::class,
+                $driver,
+            ));
+        }
     }
 
     /**
